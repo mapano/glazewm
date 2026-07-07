@@ -1,3 +1,6 @@
+#[cfg(target_os = "windows")]
+use std::{thread, time::Duration};
+
 use anyhow::Context;
 #[cfg(target_os = "windows")]
 use wm_common::WindowEffectConfig;
@@ -8,7 +11,7 @@ use wm_common::{
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "windows")]
-use wm_platform::{CornerStyle, OpacityValue};
+use wm_platform::{CornerStyle, OpacityValue, WorkspaceAnimationOverlay};
 use wm_platform::{Rect, WindowZOrder};
 
 use crate::{
@@ -207,6 +210,26 @@ fn redraw_containers(
   // Get monitors by their optimal hide corner.
   let monitors_by_hide_corner = state.monitors_by_hide_corner();
 
+  #[cfg(target_os = "windows")]
+  let slide_overlays =
+    match capture_workspace_slide_overlays(&windows_to_update, config) {
+      Ok(overlays) => overlays,
+      Err(err) => {
+        tracing::warn!(
+          "Failed to capture workspace slide overlay: {}",
+          err
+        );
+        Vec::new()
+      }
+    };
+
+  #[cfg(target_os = "windows")]
+  for slide_overlay in &slide_overlays {
+    if let Err(err) = slide_overlay.overlay.show_at_offset_x(0) {
+      tracing::warn!("Failed to show workspace slide overlay: {}", err);
+    }
+  }
+
   for window in windows_to_update.iter().rev() {
     let should_bring_to_front = windows_to_bring_to_front.contains(window);
 
@@ -332,7 +355,159 @@ fn redraw_containers(
     }
   }
 
+  #[cfg(target_os = "windows")]
+  animate_workspace_slide_overlays(slide_overlays, config);
+
   Ok(())
+}
+
+#[cfg(target_os = "windows")]
+struct WorkspaceSlideOverlay {
+  overlay: WorkspaceAnimationOverlay,
+  direction: i32,
+  slide_distance: i32,
+}
+
+#[cfg(target_os = "windows")]
+fn capture_workspace_slide_overlays(
+  windows_to_update: &[&WindowContainer],
+  config: &UserConfig,
+) -> anyhow::Result<Vec<WorkspaceSlideOverlay>> {
+  let animation = &config.value.general.workspace_switch_animation;
+  if !animation.enabled {
+    return Ok(Vec::new());
+  }
+
+  let transition_windows = windows_to_update
+    .iter()
+    .filter_map(|window| {
+      let workspace = window.workspace()?;
+      let monitor = window.monitor()?;
+      let is_entering = workspace.is_displayed()
+        && matches!(
+          window.display_state(),
+          DisplayState::Hidden | DisplayState::Hiding
+        );
+      let is_leaving = !workspace.is_displayed()
+        && matches!(
+          window.display_state(),
+          DisplayState::Shown | DisplayState::Showing
+        );
+
+      (is_entering || is_leaving).then_some((
+        (*window).clone(),
+        workspace,
+        monitor,
+        is_entering,
+      ))
+    })
+    .collect::<Vec<_>>();
+
+  if transition_windows.is_empty() {
+    return Ok(Vec::new());
+  }
+
+  let mut slide_overlays = Vec::new();
+  let mut monitor_ids = Vec::new();
+  for (_, _, monitor, _) in &transition_windows {
+    if !monitor_ids.contains(&monitor.id()) {
+      monitor_ids.push(monitor.id());
+    }
+  }
+
+  for monitor_id in monitor_ids {
+    let monitor_windows = transition_windows
+      .iter()
+      .filter(|(_, _, monitor, _)| monitor.id() == monitor_id)
+      .collect::<Vec<_>>();
+
+    let entering_workspace = monitor_windows
+      .iter()
+      .find(|(_, _, _, is_entering)| *is_entering)
+      .map(|(_, workspace, _, _)| workspace.clone());
+    let leaving_workspace = monitor_windows
+      .iter()
+      .find(|(_, _, _, is_entering)| !*is_entering)
+      .map(|(_, workspace, _, _)| workspace.clone());
+
+    let (Some(entering_workspace), Some(leaving_workspace)) =
+      (entering_workspace, leaving_workspace)
+    else {
+      continue;
+    };
+
+    let entering_index =
+      workspace_config_index(config, &entering_workspace.config().name);
+    let leaving_index =
+      workspace_config_index(config, &leaving_workspace.config().name);
+
+    let direction = match (entering_index, leaving_index) {
+      (Some(entering), Some(leaving)) if entering < leaving => -1,
+      _ => 1,
+    };
+
+    let monitor_rect = entering_workspace
+      .monitor()
+      .context("Workspace has no monitor.")?
+      .native_properties()
+      .working_area;
+    let overlay = WorkspaceAnimationOverlay::capture(&monitor_rect)?;
+
+    slide_overlays.push(WorkspaceSlideOverlay {
+      overlay,
+      direction,
+      slide_distance: monitor_rect.width(),
+    });
+  }
+
+  Ok(slide_overlays)
+}
+
+#[cfg(target_os = "windows")]
+fn animate_workspace_slide_overlays(
+  slide_overlays: Vec<WorkspaceSlideOverlay>,
+  config: &UserConfig,
+) {
+  if slide_overlays.is_empty() {
+    return;
+  }
+
+  let animation = &config.value.general.workspace_switch_animation;
+  let duration_ms = animation.duration_ms.max(1);
+  let frame_interval_ms = animation.frame_interval_ms.max(1);
+  let frame_count = duration_ms.div_ceil(frame_interval_ms).max(1);
+
+  for frame in 0..=frame_count {
+    let progress = frame as f64 / frame_count as f64;
+    let eased = 1. - (1. - progress).powi(3);
+
+    for slide_overlay in &slide_overlays {
+      let offset = (-(slide_overlay.direction as f64)
+        * slide_overlay.slide_distance as f64
+        * eased)
+        .round() as i32;
+
+      if let Err(err) = slide_overlay.overlay.set_offset_x(offset) {
+        tracing::warn!("Failed to move workspace slide overlay: {}", err);
+      }
+    }
+
+    if frame < frame_count {
+      thread::sleep(Duration::from_millis(frame_interval_ms));
+    }
+  }
+}
+
+#[cfg(target_os = "windows")]
+fn workspace_config_index(
+  config: &UserConfig,
+  workspace_name: &str,
+) -> Option<usize> {
+  config
+    .value
+    .workspaces
+    .iter()
+    .position(|workspace| workspace.name == workspace_name)
 }
 
 fn reposition_window(

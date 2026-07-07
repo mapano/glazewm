@@ -80,6 +80,9 @@ pub struct GeneralConfig {
   /// workspace when focusing the current workspace.
   pub toggle_workspace_on_refocus: bool,
 
+  /// Animation used when switching between workspaces.
+  pub workspace_switch_animation: WorkspaceSwitchAnimationConfig,
+
   /// Commands to run when the WM has started (e.g. to run a script or
   /// launch another application).
   pub startup_commands: Vec<InvokeCommand>,
@@ -104,6 +107,7 @@ impl Default for GeneralConfig {
       cursor_jump: CursorJumpConfig::default(),
       focus_follows_cursor: false,
       toggle_workspace_on_refocus: true,
+      workspace_switch_animation: Default::default(),
       startup_commands: vec![],
       shutdown_commands: vec![],
       config_reload_commands: vec![],
@@ -118,6 +122,29 @@ impl Default for GeneralConfig {
         }
       },
       show_all_in_taskbar: false,
+    }
+  }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct WorkspaceSwitchAnimationConfig {
+  /// Whether workspace switch animation is enabled.
+  pub enabled: bool,
+
+  /// Animation duration in milliseconds.
+  pub duration_ms: u64,
+
+  /// Delay between animation frames in milliseconds.
+  pub frame_interval_ms: u64,
+}
+
+impl Default for WorkspaceSwitchAnimationConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      duration_ms: 120,
+      frame_interval_ms: 4,
     }
   }
 }

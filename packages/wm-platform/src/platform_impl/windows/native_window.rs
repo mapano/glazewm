@@ -720,6 +720,10 @@ impl NativeWindow {
   /// `DWMWA_CLOAKED` attribute is used to check whether these apps are
   /// visible.
   fn is_cloaked(&self) -> crate::Result<bool> {
+    Ok(self.cloak_reason()? != 0)
+  }
+
+  fn cloak_reason(&self) -> crate::Result<u32> {
     let mut cloaked = 0u32;
 
     unsafe {
@@ -732,7 +736,7 @@ impl NativeWindow {
       )
     }?;
 
-    Ok(cloaked != 0)
+    Ok(cloaked)
   }
 }
 
@@ -777,7 +781,18 @@ pub(crate) fn visible_windows(
     handles
       .into_iter()
       .map(NativeWindow::new)
-      .filter(|window| window.is_visible().unwrap_or(false))
+      .filter(|window| {
+        let is_visible =
+          unsafe { IsWindowVisible(window.hwnd()) }.as_bool();
+        let was_cloaked_by_app = window
+          .cloak_reason()
+          // DWM_CLOAKED_APP means the app explicitly cloaked the window.
+          // GlazeWM uses ApplicationView::SetCloak, so include these
+          // windows during startup/reload recovery.
+          .is_ok_and(|reason| reason == 1);
+
+        is_visible || was_cloaked_by_app
+      })
       .map(Into::into)
       .collect(),
   )

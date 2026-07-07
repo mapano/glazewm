@@ -18,6 +18,14 @@ general:
   # workspace when focusing the current workspace.
   toggle_workspace_on_refocus: false
 
+  workspace_switch_animation:
+    # Whether to slide windows when switching workspaces.
+    enabled: false
+    # Animation duration in milliseconds.
+    duration_ms: 120
+    # Delay between animation frames in milliseconds.
+    frame_interval_ms: 4
+
   cursor_jump:
     # Whether to automatically move the cursor on the specified trigger.
     enabled: true

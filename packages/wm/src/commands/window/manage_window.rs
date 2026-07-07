@@ -1,6 +1,8 @@
 use anyhow::Context;
 use tracing::info;
 use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{NativeWindow, RectDelta};
 
 use crate::{
@@ -91,6 +93,11 @@ pub fn manage_window(
 fn check_is_manageable(
   native_window: &NativeWindow,
 ) -> anyhow::Result<Option<NativeWindowProperties>> {
+  #[cfg(target_os = "windows")]
+  if !native_window.is_visible()? {
+    let _ = native_window.set_cloaked(false);
+  }
+
   if !native_window.is_visible()? {
     return Ok(None);
   }

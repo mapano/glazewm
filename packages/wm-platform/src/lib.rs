@@ -16,6 +16,8 @@ mod platform_impl;
 mod single_instance;
 mod thread_bound;
 mod window_listener;
+#[cfg(target_os = "windows")]
+mod workspace_animation_overlay;
 
 #[cfg(feature = "test_utils")]
 pub mod test_utils;
@@ -41,3 +43,5 @@ pub use windows::Win32::UI::WindowsAndMessaging::{
   WINDOW_STYLE, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
   WS_MAXIMIZEBOX,
 };
+#[cfg(target_os = "windows")]
+pub use workspace_animation_overlay::*;
