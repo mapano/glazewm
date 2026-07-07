@@ -1,18 +1,24 @@
 use anyhow::Context;
 use tracing::info;
-use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
+use wm_common::{
+  try_warn, TilingDirection, TilingMethod, WindowRuleEvent, WindowState,
+  WmEvent,
+};
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{NativeWindow, RectDelta};
 
 use crate::{
   commands::{
-    container::{attach_container, set_focused_descendant},
+    container::{
+      attach_container, set_focused_descendant, wrap_in_split_container,
+    },
     window::run_window_rules,
   },
   models::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
-    TilingWindow, WindowContainer,
+    SplitContainer, TilingContainer, TilingWindow, WindowContainer,
+    Workspace,
   },
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
@@ -177,14 +183,16 @@ fn create_window(
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
 
   // Attach the new window as the first child of the target parent (if
-  // provided), otherwise, add as a sibling of the focused container.
-  let (target_parent, target_index) = match target_parent {
-    Some(parent) => (parent, 0),
-    None => insertion_target(&window_state, state)?,
+  // provided), otherwise, insert it using the configured tiling method.
+  let insertion_target = match target_parent {
+    Some(parent) => WindowInsertionTarget::AtIndex {
+      target_parent: parent,
+      target_index: 0,
+    },
+    None => insertion_target(&window_state, state, config)?,
   };
 
-  let target_workspace =
-    target_parent.workspace().context("No target workspace.")?;
+  let target_workspace = insertion_target.target_workspace()?;
 
   let prefers_centered = config
     .value
@@ -249,10 +257,10 @@ fn create_window(
     .into(),
   };
 
-  attach_container(
+  attach_window_container(
     &window_container.clone().into(),
-    &target_parent,
-    Some(target_index),
+    insertion_target,
+    config,
   )?;
 
   // The OS might spawn the window on a different monitor to the target
@@ -326,10 +334,34 @@ fn window_state_to_create(
 ///   3. If no tiling windows exist, append to the workspace.
 ///
 /// Returns tuple of (parent container, insertion index).
+enum WindowInsertionTarget {
+  AtIndex {
+    target_parent: Container,
+    target_index: usize,
+  },
+  BspSplit {
+    sibling: TilingContainer,
+  },
+}
+
+impl WindowInsertionTarget {
+  fn target_workspace(&self) -> anyhow::Result<Workspace> {
+    match self {
+      Self::AtIndex { target_parent, .. } => {
+        target_parent.workspace().context("No target workspace.")
+      }
+      Self::BspSplit { sibling } => {
+        sibling.workspace().context("No target workspace.")
+      }
+    }
+  }
+}
+
 fn insertion_target(
   window_state: &WindowState,
   state: &WmState,
-) -> anyhow::Result<(Container, usize)> {
+  config: &UserConfig,
+) -> anyhow::Result<WindowInsertionTarget> {
   let focused_container =
     state.focused_container().context("No focused container.")?;
 
@@ -339,24 +371,167 @@ fn insertion_target(
   // For tiling windows, try to find a suitable tiling window to insert
   // next to.
   if *window_state == WindowState::Tiling {
-    let sibling = match focused_container {
-      Container::TilingWindow(_) => Some(focused_container),
+    let sibling = match &focused_container {
+      Container::TilingWindow(_) => {
+        focused_container.as_tiling_container().ok()
+      }
       _ => focused_workspace
         .descendant_focus_order()
-        .find(Container::is_tiling_window),
+        .find(Container::is_tiling_window)
+        .and_then(|container| container.as_tiling_container().ok()),
     };
 
     if let Some(sibling) = sibling {
-      return Ok((
-        sibling.parent().context("No parent.")?,
-        sibling.index() + 1,
-      ));
+      return if config.value.window_behavior.tiling_method
+        == TilingMethod::Bsp
+      {
+        Ok(WindowInsertionTarget::BspSplit { sibling })
+      } else {
+        Ok(WindowInsertionTarget::AtIndex {
+          target_parent: sibling.parent().context("No parent.")?,
+          target_index: sibling.index() + 1,
+        })
+      };
     }
   }
 
   // Default to appending to workspace.
-  Ok((
-    focused_workspace.clone().into(),
-    focused_workspace.child_count(),
-  ))
+  Ok(WindowInsertionTarget::AtIndex {
+    target_parent: focused_workspace.clone().into(),
+    target_index: focused_workspace.child_count(),
+  })
+}
+
+fn attach_window_container(
+  window: &Container,
+  insertion_target: WindowInsertionTarget,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  match insertion_target {
+    WindowInsertionTarget::AtIndex {
+      target_parent,
+      target_index,
+    } => attach_container(window, &target_parent, Some(target_index)),
+    WindowInsertionTarget::BspSplit { sibling } => {
+      attach_bsp_container(window, &sibling, &config.value.gaps)
+    }
+  }
+}
+
+fn attach_bsp_container(
+  window: &Container,
+  sibling: &TilingContainer,
+  gaps_config: &wm_common::GapsConfig,
+) -> anyhow::Result<()> {
+  let target_parent = sibling.parent().context("No parent.")?;
+  let split_container = SplitContainer::new(
+    bsp_split_direction(sibling)?,
+    gaps_config.clone(),
+  );
+
+  wrap_in_split_container(
+    &split_container,
+    &target_parent,
+    &[sibling.clone()],
+  )?;
+
+  attach_container(window, &split_container.into(), None)
+}
+
+fn bsp_split_direction(
+  sibling: &TilingContainer,
+) -> anyhow::Result<TilingDirection> {
+  let rect = sibling.to_rect()?;
+
+  Ok(if rect.width() >= rect.height() {
+    TilingDirection::Horizontal
+  } else {
+    TilingDirection::Vertical
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::{GapsConfig, TilingDirection};
+  use wm_platform::Rect;
+
+  use super::attach_bsp_container;
+  use crate::{
+    models::{
+      Container, Monitor, TilingContainer, TilingWindow, Workspace,
+    },
+    traits::{CommonGetters, TilingDirectionGetters, TilingSizeGetters},
+  };
+
+  #[test]
+  fn bsp_insert_splits_wide_leaf_horizontally() {
+    let first = TilingWindow::mock().call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![first.clone().into()])
+      .call();
+    let _monitor = Monitor::mock()
+      .working_area(Rect::from_xy(0, 0, 1200, 600))
+      .workspaces(vec![workspace.clone()])
+      .call();
+    let second = TilingWindow::mock().call();
+
+    let first_tiling: TilingContainer = first.clone().into();
+    let second_container: Container = second.clone().into();
+
+    attach_bsp_container(
+      &second_container,
+      &first_tiling,
+      &GapsConfig::default(),
+    )
+    .unwrap();
+
+    let split = workspace
+      .children()
+      .front()
+      .unwrap()
+      .as_split()
+      .unwrap()
+      .clone();
+
+    assert_eq!(workspace.child_count(), 1);
+    assert_eq!(split.child_count(), 2);
+    assert_eq!(split.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(first.parent().unwrap().id(), split.id());
+    assert_eq!(second.parent().unwrap().id(), split.id());
+    assert!((first.tiling_size() - 0.5).abs() < f32::EPSILON);
+    assert!((second.tiling_size() - 0.5).abs() < f32::EPSILON);
+  }
+
+  #[test]
+  fn bsp_insert_splits_tall_leaf_vertically() {
+    let first = TilingWindow::mock().call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![first.clone().into()])
+      .call();
+    let _monitor = Monitor::mock()
+      .working_area(Rect::from_xy(0, 0, 600, 1200))
+      .workspaces(vec![workspace.clone()])
+      .call();
+    let second = TilingWindow::mock().call();
+
+    let first_tiling: TilingContainer = first.clone().into();
+    let second_container: Container = second.into();
+
+    attach_bsp_container(
+      &second_container,
+      &first_tiling,
+      &GapsConfig::default(),
+    )
+    .unwrap();
+
+    let split = workspace
+      .children()
+      .front()
+      .unwrap()
+      .as_split()
+      .unwrap()
+      .clone();
+
+    assert_eq!(split.tiling_direction(), TilingDirection::Vertical);
+  }
 }

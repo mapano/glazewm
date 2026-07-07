@@ -109,6 +109,11 @@ window_behavior:
   # Allowed values: 'tiling', 'floating'.
   initial_state: 'tiling'
 
+  # Method used when inserting new tiling windows.
+  # - 'split_tree': Existing i3-like behavior.
+  # - 'bsp': Split the focused tiling window along its longest side.
+  tiling_method: 'split_tree'
+
   # Sets the default options for when a new window is created. This also
   # changes the defaults for when the state change commands, like
   # `set-floating`, are used without any flags.

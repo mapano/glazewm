@@ -196,10 +196,24 @@ pub struct WindowBehaviorConfig {
   /// New windows are created in this state whenever possible.
   pub initial_state: InitialWindowState,
 
+  /// Method used when inserting new tiling windows into the layout tree.
+  pub tiling_method: TilingMethod,
+
   /// Sets the default options for when a new window is created. This also
   /// changes the defaults for when the state change commands, like
   /// `set_floating`, are used without any flags.
   pub state_defaults: WindowStateDefaultsConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TilingMethod {
+  /// Existing i3-like split tree behavior.
+  #[default]
+  SplitTree,
+
+  /// Binary space partitioning where each insertion splits a tiling leaf.
+  Bsp,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
