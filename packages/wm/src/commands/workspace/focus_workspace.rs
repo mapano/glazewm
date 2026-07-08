@@ -68,6 +68,10 @@ pub fn focus_workspace(
     // Display the workspace to switch focus to.
     state
       .pending_sync
+      .queue_workspace_transition(
+        displayed_workspace.clone(),
+        target_workspace.clone(),
+      )
       .queue_container_to_redraw(displayed_workspace)
       .queue_container_to_redraw(target_workspace);
 

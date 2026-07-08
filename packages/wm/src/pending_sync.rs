@@ -17,6 +17,9 @@ pub struct PendingSync {
   /// focused window's state should be brought to the front.
   workspaces_to_reorder: Vec<Workspace>,
 
+  /// Workspace transition that should be animated during the next redraw.
+  workspace_transition: Option<WorkspaceTransition>,
+
   /// Whether native focus should be reassigned to the WM's focused
   /// container.
   needs_focus_update: bool,
@@ -32,10 +35,17 @@ pub struct PendingSync {
   needs_cursor_jump: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct WorkspaceTransition {
+  pub entering: Workspace,
+  pub leaving: Workspace,
+}
+
 impl PendingSync {
   pub fn has_changes(&self) -> bool {
     !self.containers_to_redraw.is_empty()
       || !self.workspaces_to_reorder.is_empty()
+      || self.workspace_transition.is_some()
       || self.needs_focus_update
       || self.needs_focused_effect_update
       || self.needs_all_effects_update
@@ -45,6 +55,7 @@ impl PendingSync {
   pub fn clear(&mut self) -> &mut Self {
     self.containers_to_redraw.clear();
     self.workspaces_to_reorder.clear();
+    self.workspace_transition = None;
     self.needs_focus_update = false;
     self.needs_focused_effect_update = false;
     self.needs_all_effects_update = false;
@@ -96,6 +107,19 @@ impl PendingSync {
     self
   }
 
+  pub fn queue_workspace_transition(
+    &mut self,
+    leaving: Workspace,
+    entering: Workspace,
+  ) -> &mut Self {
+    if leaving.id() != entering.id() {
+      self.workspace_transition =
+        Some(WorkspaceTransition { entering, leaving });
+    }
+
+    self
+  }
+
   pub fn queue_focus_change(&mut self) -> &mut Self {
     self.needs_focus_update = true;
     self
@@ -138,5 +162,9 @@ impl PendingSync {
 
   pub fn workspaces_to_reorder(&self) -> &Vec<Workspace> {
     &self.workspaces_to_reorder
+  }
+
+  pub fn workspace_transition(&self) -> Option<&WorkspaceTransition> {
+    self.workspace_transition.as_ref()
   }
 }

@@ -211,17 +211,17 @@ fn redraw_containers(
   let monitors_by_hide_corner = state.monitors_by_hide_corner();
 
   #[cfg(target_os = "windows")]
-  let slide_overlays =
-    match capture_workspace_slide_overlays(&windows_to_update, config) {
-      Ok(overlays) => overlays,
-      Err(err) => {
-        tracing::warn!(
-          "Failed to capture workspace slide overlay: {}",
-          err
-        );
-        Vec::new()
-      }
-    };
+  let slide_overlays = match capture_workspace_slide_overlays(
+    &windows_to_update,
+    state.pending_sync.workspace_transition(),
+    config,
+  ) {
+    Ok(overlays) => overlays,
+    Err(err) => {
+      tracing::warn!("Failed to capture workspace slide overlay: {}", err);
+      Vec::new()
+    }
+  };
 
   #[cfg(target_os = "windows")]
   for slide_overlay in &slide_overlays {
@@ -371,11 +371,19 @@ struct WorkspaceSlideOverlay {
 #[cfg(target_os = "windows")]
 fn capture_workspace_slide_overlays(
   windows_to_update: &[&WindowContainer],
+  workspace_transition: Option<&crate::pending_sync::WorkspaceTransition>,
   config: &UserConfig,
 ) -> anyhow::Result<Vec<WorkspaceSlideOverlay>> {
   let animation = &config.value.general.workspace_switch_animation;
   if !animation.enabled {
     return Ok(Vec::new());
+  }
+
+  if let Some(workspace_transition) = workspace_transition {
+    return capture_workspace_transition_slide_overlay(
+      workspace_transition,
+      config,
+    );
   }
 
   let transition_windows = windows_to_update
@@ -446,21 +454,46 @@ fn capture_workspace_slide_overlays(
       _ => 1,
     };
 
-    let monitor_rect = entering_workspace
-      .monitor()
-      .context("Workspace has no monitor.")?
-      .native_properties()
-      .working_area;
-    let overlay = WorkspaceAnimationOverlay::capture(&monitor_rect)?;
+    let animation_rect = entering_workspace.to_rect()?;
+    let overlay = WorkspaceAnimationOverlay::capture(&animation_rect)?;
 
     slide_overlays.push(WorkspaceSlideOverlay {
       overlay,
       direction,
-      slide_distance: monitor_rect.width(),
+      slide_distance: animation_rect.width(),
     });
   }
 
   Ok(slide_overlays)
+}
+
+#[cfg(target_os = "windows")]
+fn capture_workspace_transition_slide_overlay(
+  workspace_transition: &crate::pending_sync::WorkspaceTransition,
+  config: &UserConfig,
+) -> anyhow::Result<Vec<WorkspaceSlideOverlay>> {
+  let entering_index = workspace_config_index(
+    config,
+    &workspace_transition.entering.config().name,
+  );
+  let leaving_index = workspace_config_index(
+    config,
+    &workspace_transition.leaving.config().name,
+  );
+
+  let direction = match (entering_index, leaving_index) {
+    (Some(entering), Some(leaving)) if entering < leaving => -1,
+    _ => 1,
+  };
+
+  let animation_rect = workspace_transition.entering.to_rect()?;
+  let overlay = WorkspaceAnimationOverlay::capture(&animation_rect)?;
+
+  Ok(vec![WorkspaceSlideOverlay {
+    overlay,
+    direction,
+    slide_distance: animation_rect.width(),
+  }])
 }
 
 #[cfg(target_os = "windows")]
