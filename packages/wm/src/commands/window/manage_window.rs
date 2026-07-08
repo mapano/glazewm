@@ -14,6 +14,7 @@ use crate::{
       attach_container, set_focused_descendant, wrap_in_split_container,
     },
     window::run_window_rules,
+    workspace::activate_workspace,
   },
   models::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
@@ -181,6 +182,11 @@ fn create_window(
   let gaps_config = config.value.gaps.clone();
   let window_state =
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
+  let initial_workspace = if target_parent.is_none() {
+    initial_workspace_from_rules(&native_properties, state, config)?
+  } else {
+    None
+  };
 
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, insert it using the configured tiling method.
@@ -189,7 +195,9 @@ fn create_window(
       target_parent: parent,
       target_index: 0,
     },
-    None => insertion_target(&window_state, state, config)?,
+    None => {
+      insertion_target(&window_state, state, config, initial_workspace)?
+    }
   };
 
   let target_workspace = insertion_target.target_workspace()?;
@@ -361,24 +369,34 @@ fn insertion_target(
   window_state: &WindowState,
   state: &WmState,
   config: &UserConfig,
+  target_workspace: Option<Workspace>,
 ) -> anyhow::Result<WindowInsertionTarget> {
   let focused_container =
     state.focused_container().context("No focused container.")?;
 
   let focused_workspace =
     focused_container.workspace().context("No workspace.")?;
+  let target_workspace =
+    target_workspace.unwrap_or(focused_workspace.clone());
 
   // For tiling windows, try to find a suitable tiling window to insert
   // next to.
   if *window_state == WindowState::Tiling {
-    let sibling = match &focused_container {
-      Container::TilingWindow(_) => {
-        focused_container.as_tiling_container().ok()
+    let sibling = if target_workspace.id() == focused_workspace.id() {
+      match &focused_container {
+        Container::TilingWindow(_) => {
+          focused_container.as_tiling_container().ok()
+        }
+        _ => focused_workspace
+          .descendant_focus_order()
+          .find(Container::is_tiling_window)
+          .and_then(|container| container.as_tiling_container().ok()),
       }
-      _ => focused_workspace
+    } else {
+      target_workspace
         .descendant_focus_order()
         .find(Container::is_tiling_window)
-        .and_then(|container| container.as_tiling_container().ok()),
+        .and_then(|container| container.as_tiling_container().ok())
     };
 
     if let Some(sibling) = sibling {
@@ -397,9 +415,27 @@ fn insertion_target(
 
   // Default to appending to workspace.
   Ok(WindowInsertionTarget::AtIndex {
-    target_parent: focused_workspace.clone().into(),
-    target_index: focused_workspace.child_count(),
+    target_index: target_workspace.child_count(),
+    target_parent: target_workspace.into(),
   })
+}
+
+fn initial_workspace_from_rules(
+  native_properties: &NativeWindowProperties,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<Option<Workspace>> {
+  let Some(workspace_name) =
+    config.initial_workspace_name_for_window(native_properties)
+  else {
+    return Ok(None);
+  };
+
+  if state.workspace_by_name(&workspace_name).is_none() {
+    activate_workspace(Some(&workspace_name), None, state, config)?;
+  }
+
+  Ok(state.workspace_by_name(&workspace_name))
 }
 
 fn attach_window_container(

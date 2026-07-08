@@ -7,7 +7,7 @@ use wm_common::{
 };
 
 use crate::{
-  models::{Monitor, WindowContainer, Workspace},
+  models::{Monitor, NativeWindowProperties, WindowContainer, Workspace},
   traits::{CommonGetters, WindowGetters},
 };
 
@@ -224,10 +224,7 @@ impl UserConfig {
     window: &WindowContainer,
     event: &WindowRuleEvent,
   ) -> Vec<WindowRuleConfig> {
-    let window_title = window.native_properties().title;
-    #[cfg(target_os = "windows")]
-    let window_class = window.native_properties().class_name;
-    let window_process = window.native_properties().process_name;
+    let native_properties = window.native_properties();
 
     let pending_window_rules = self
       .window_rules_by_event
@@ -242,46 +239,79 @@ impl UserConfig {
 
         // Check if the window matches the rule.
         rule.match_window.iter().any(|match_config| {
-          let is_process_match = match_config
-            .window_process
-            .as_ref()
-            .is_none_or(|match_type| {
-              // TODO: Temp fix for matching Zebar on both platforms with
-              // the same process name. Consider using lowercase for every
-              // `equals` match type.
-              if window_process == "Zebar" {
-                match_type.is_match("Zebar")
-                  || match_type.is_match("zebar")
-              } else {
-                match_type.is_match(&window_process)
-              }
-            });
-
-          let is_class_match = {
-            #[cfg(target_os = "windows")]
-            {
-              match_config.window_class.as_ref().is_none_or(|match_type| {
-                match_type.is_match(&window_class)
-              })
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-              match_config.window_class.is_none()
-            }
-          };
-
-          let is_title_match = match_config
-            .window_title
-            .as_ref()
-            .is_none_or(|match_type| match_type.is_match(&window_title));
-
-          is_process_match && is_class_match && is_title_match
+          Self::matches_window_config(&native_properties, match_config)
         })
       })
       .cloned()
       .collect::<Vec<_>>();
 
     pending_window_rules
+  }
+
+  pub fn initial_workspace_name_for_window(
+    &self,
+    native_properties: &NativeWindowProperties,
+  ) -> Option<String> {
+    self
+      .window_rules_by_event
+      .get(&WindowRuleEvent::Manage)?
+      .iter()
+      .filter(|rule| {
+        rule.match_window.iter().any(|match_config| {
+          Self::matches_window_config(native_properties, match_config)
+        })
+      })
+      .find_map(|rule| {
+        rule.commands.iter().find_map(|command| match command {
+          InvokeCommand::Move(args) => args.workspace.clone(),
+          _ => None,
+        })
+      })
+  }
+
+  fn matches_window_config(
+    native_properties: &NativeWindowProperties,
+    match_config: &WindowMatchConfig,
+  ) -> bool {
+    let window_title = native_properties.title.clone();
+    #[cfg(target_os = "windows")]
+    let window_class = native_properties.class_name.clone();
+    let window_process = native_properties.process_name.clone();
+
+    let is_process_match = match_config
+      .window_process
+      .as_ref()
+      .is_none_or(|match_type| {
+        // TODO: Temp fix for matching Zebar on both platforms with
+        // the same process name. Consider using lowercase for every
+        // `equals` match type.
+        if window_process == "Zebar" {
+          match_type.is_match("Zebar") || match_type.is_match("zebar")
+        } else {
+          match_type.is_match(&window_process)
+        }
+      });
+
+    let is_class_match = {
+      #[cfg(target_os = "windows")]
+      {
+        match_config
+          .window_class
+          .as_ref()
+          .is_none_or(|match_type| match_type.is_match(&window_class))
+      }
+      #[cfg(not(target_os = "windows"))]
+      {
+        match_config.window_class.is_none()
+      }
+    };
+
+    let is_title_match = match_config
+      .window_title
+      .as_ref()
+      .is_none_or(|match_type| match_type.is_match(&window_title));
+
+    is_process_match && is_class_match && is_title_match
   }
 
   pub fn inactive_workspace_configs(
