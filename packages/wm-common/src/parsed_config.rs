@@ -132,6 +132,9 @@ pub struct WorkspaceSwitchAnimationConfig {
   /// Whether workspace switch animation is enabled.
   pub enabled: bool,
 
+  /// Renderer used for workspace switch animation.
+  pub renderer: WorkspaceSwitchAnimationRenderer,
+
   /// Animation duration in milliseconds.
   pub duration_ms: u64,
 
@@ -143,10 +146,20 @@ impl Default for WorkspaceSwitchAnimationConfig {
   fn default() -> Self {
     Self {
       enabled: false,
+      renderer: WorkspaceSwitchAnimationRenderer::Gdi,
       duration_ms: 120,
       frame_interval_ms: 4,
     }
   }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSwitchAnimationRenderer {
+  Auto,
+  #[default]
+  Gdi,
+  Dcomp,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

@@ -21,6 +21,11 @@ general:
   workspace_switch_animation:
     # Whether to slide windows when switching workspaces.
     enabled: false
+    # Renderer for workspace switching animation.
+    # - 'gdi': Stable screenshot overlay.
+    # - 'dcomp': Experimental DirectComposition renderer.
+    # - 'auto': Prefer the best available renderer.
+    renderer: 'gdi'
     # Animation duration in milliseconds.
     duration_ms: 120
     # Delay between animation frames in milliseconds.

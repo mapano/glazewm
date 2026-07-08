@@ -2,16 +2,19 @@
 use std::{thread, time::Duration};
 
 use anyhow::Context;
-#[cfg(target_os = "windows")]
-use wm_common::WindowEffectConfig;
 use wm_common::{
   CursorJumpTrigger, DisplayState, HideCorner, HideMethod, UniqueExt,
   WindowState, WmEvent,
 };
 #[cfg(target_os = "windows")]
+use wm_common::{WindowEffectConfig, WorkspaceSwitchAnimationRenderer};
+#[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "windows")]
-use wm_platform::{CornerStyle, OpacityValue, WorkspaceAnimationOverlay};
+use wm_platform::{
+  CornerStyle, OpacityValue, WorkspaceAnimationDcompFrame,
+  WorkspaceAnimationDcompOverlay, WorkspaceAnimationOverlay,
+};
 use wm_platform::{Rect, WindowZOrder};
 
 use crate::{
@@ -225,8 +228,10 @@ fn redraw_containers(
 
   #[cfg(target_os = "windows")]
   for slide_overlay in &slide_overlays {
-    if let Err(err) = slide_overlay.overlay.show_at_offset_x(0) {
-      tracing::warn!("Failed to show workspace slide overlay: {}", err);
+    if let WorkspaceSlideOverlay::Gdi { overlay, .. } = slide_overlay {
+      if let Err(err) = overlay.show_at_offset_x(0) {
+        tracing::warn!("Failed to show workspace slide overlay: {}", err);
+      }
     }
   }
 
@@ -362,10 +367,17 @@ fn redraw_containers(
 }
 
 #[cfg(target_os = "windows")]
-struct WorkspaceSlideOverlay {
-  overlay: WorkspaceAnimationOverlay,
-  direction: i32,
-  slide_distance: i32,
+enum WorkspaceSlideOverlay {
+  Gdi {
+    overlay: WorkspaceAnimationOverlay,
+    direction: i32,
+    slide_distance: i32,
+  },
+  DcompPending {
+    overlay: WorkspaceAnimationDcompOverlay,
+    old_frame: WorkspaceAnimationDcompFrame,
+    direction: i32,
+  },
 }
 
 #[cfg(target_os = "windows")]
@@ -377,6 +389,13 @@ fn capture_workspace_slide_overlays(
   let animation = &config.value.general.workspace_switch_animation;
   if !animation.enabled {
     return Ok(Vec::new());
+  }
+
+  if animation.renderer == WorkspaceSwitchAnimationRenderer::Dcomp {
+    return capture_workspace_dcomp_slide_overlays(
+      workspace_transition,
+      config,
+    );
   }
 
   if let Some(workspace_transition) = workspace_transition {
@@ -457,7 +476,7 @@ fn capture_workspace_slide_overlays(
     let animation_rect = entering_workspace.to_rect()?;
     let overlay = WorkspaceAnimationOverlay::capture(&animation_rect)?;
 
-    slide_overlays.push(WorkspaceSlideOverlay {
+    slide_overlays.push(WorkspaceSlideOverlay::Gdi {
       overlay,
       direction,
       slide_distance: animation_rect.width(),
@@ -489,11 +508,44 @@ fn capture_workspace_transition_slide_overlay(
   let animation_rect = workspace_transition.entering.to_rect()?;
   let overlay = WorkspaceAnimationOverlay::capture(&animation_rect)?;
 
-  Ok(vec![WorkspaceSlideOverlay {
+  Ok(vec![WorkspaceSlideOverlay::Gdi {
     overlay,
     direction,
     slide_distance: animation_rect.width(),
   }])
+}
+
+#[cfg(target_os = "windows")]
+fn capture_workspace_dcomp_slide_overlays(
+  workspace_transition: Option<&crate::pending_sync::WorkspaceTransition>,
+  config: &UserConfig,
+) -> anyhow::Result<Vec<WorkspaceSlideOverlay>> {
+  if let Some(workspace_transition) = workspace_transition {
+    let entering_index = workspace_config_index(
+      config,
+      &workspace_transition.entering.config().name,
+    );
+    let leaving_index = workspace_config_index(
+      config,
+      &workspace_transition.leaving.config().name,
+    );
+    let direction = match (entering_index, leaving_index) {
+      (Some(entering), Some(leaving)) if entering < leaving => -1,
+      _ => 1,
+    };
+    let animation_rect = workspace_transition.entering.to_rect()?;
+    let old_frame =
+      WorkspaceAnimationDcompFrame::capture(&animation_rect)?;
+    let overlay = WorkspaceAnimationDcompOverlay::hold(&old_frame)?;
+
+    return Ok(vec![WorkspaceSlideOverlay::DcompPending {
+      overlay,
+      old_frame,
+      direction,
+    }]);
+  }
+
+  Ok(Vec::new())
 }
 
 #[cfg(target_os = "windows")]
@@ -510,23 +562,67 @@ fn animate_workspace_slide_overlays(
   let frame_interval_ms = animation.frame_interval_ms.max(1);
   let frame_count = duration_ms.div_ceil(frame_interval_ms).max(1);
 
-  for frame in 0..=frame_count {
-    let progress = frame as f64 / frame_count as f64;
-    let eased = 1. - (1. - progress).powi(3);
+  let has_gdi_overlay = slide_overlays
+    .iter()
+    .any(|overlay| matches!(overlay, WorkspaceSlideOverlay::Gdi { .. }));
 
-    for slide_overlay in &slide_overlays {
-      let offset = (-(slide_overlay.direction as f64)
-        * slide_overlay.slide_distance as f64
-        * eased)
-        .round() as i32;
+  if has_gdi_overlay {
+    for frame in 0..=frame_count {
+      let progress = frame as f64 / frame_count as f64;
+      let eased = 1. - (1. - progress).powi(3);
 
-      if let Err(err) = slide_overlay.overlay.set_offset_x(offset) {
-        tracing::warn!("Failed to move workspace slide overlay: {}", err);
+      for slide_overlay in &slide_overlays {
+        if let WorkspaceSlideOverlay::Gdi {
+          overlay,
+          direction,
+          slide_distance,
+        } = slide_overlay
+        {
+          let offset = (-(*direction as f64)
+            * *slide_distance as f64
+            * eased)
+            .round() as i32;
+
+          if let Err(err) = overlay.set_offset_x(offset) {
+            tracing::warn!(
+              "Failed to move workspace slide overlay: {}",
+              err
+            );
+          }
+        }
+      }
+
+      if frame < frame_count {
+        thread::sleep(Duration::from_millis(frame_interval_ms));
       }
     }
+  }
 
-    if frame < frame_count {
-      thread::sleep(Duration::from_millis(frame_interval_ms));
+  for slide_overlay in slide_overlays {
+    if let WorkspaceSlideOverlay::DcompPending {
+      mut overlay,
+      old_frame,
+      direction,
+    } = slide_overlay
+    {
+      let result = overlay
+        .capture_frame_behind(old_frame.rect())
+        .and_then(|new_frame| {
+          overlay.prepare_slide(&old_frame, &new_frame, direction)
+        })
+        .and_then(|()| {
+          overlay.animate_slide(
+            Duration::from_millis(duration_ms),
+            Duration::from_millis(frame_interval_ms),
+          )
+        });
+
+      if let Err(err) = result {
+        tracing::warn!(
+          "Failed to run DComp workspace slide animation: {}",
+          err
+        );
+      }
     }
   }
 }
