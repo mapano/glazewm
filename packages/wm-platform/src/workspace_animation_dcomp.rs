@@ -1,4 +1,5 @@
 use std::{
+  cell::RefCell,
   ffi::c_void,
   mem::size_of,
   ptr::{copy_nonoverlapping, null_mut},
@@ -8,7 +9,7 @@ use std::{
 };
 
 use windows::{
-  core::{w, ComInterface},
+  core::{w, ComInterface, IUnknown},
   Win32::{
     Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::{
@@ -59,7 +60,20 @@ use windows::{
 
 use crate::{platform_impl::com::COM_INIT, Rect};
 
+const BYTES_PER_PIXEL: usize = 4;
+const MAX_FRAME_PIXELS: usize = 20_000_000;
+
 static REGISTER_DCOMP_OVERLAY_CLASS: OnceLock<()> = OnceLock::new();
+thread_local! {
+  static SHARED_DCOMP_DEVICES: RefCell<Option<SharedDcompDevices>> =
+    RefCell::new(None);
+}
+
+struct SharedDcompDevices {
+  d3d_device: ID3D11Device,
+  d3d_context: ID3D11DeviceContext,
+  dcomp_device: IDCompositionDevice,
+}
 
 pub struct WorkspaceAnimationDcompFrame {
   rect: Rect,
@@ -68,6 +82,8 @@ pub struct WorkspaceAnimationDcompFrame {
 
 impl WorkspaceAnimationDcompFrame {
   pub fn capture(rect: &Rect) -> crate::Result<Self> {
+    validate_frame_rect(rect)?;
+
     Ok(Self {
       rect: rect.clone(),
       pixels: capture_rect_pixels(rect)?,
@@ -98,31 +114,25 @@ impl WorkspaceAnimationDcompOverlay {
     register_dcomp_overlay_class();
 
     let rect = &frame.rect;
+    let (width, height, _) = validate_frame_rect(rect)?;
 
     COM_INIT.with(|_| {
       let hwnd = create_overlay_window(rect)?;
-      let (d3d_device, d3d_context) = create_d3d_device()?;
-      let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-      let dcomp_device: IDCompositionDevice =
-        unsafe { DCompositionCreateDevice(&dxgi_device) }?;
+      let (d3d_device, d3d_context, dcomp_device) =
+        shared_dcomp_devices()?;
       let target =
         unsafe { dcomp_device.CreateTargetForHwnd(hwnd, BOOL(1)) }?;
       let visual = unsafe { dcomp_device.CreateVisual() }?;
       let surface = unsafe {
         dcomp_device.CreateSurface(
-          rect.width() as u32,
-          rect.height() as u32,
+          width as u32,
+          height as u32,
           DXGI_FORMAT_B8G8R8A8_UNORM,
           DXGI_ALPHA_MODE_PREMULTIPLIED,
         )
       }?;
 
-      draw_frame_surface(
-        &surface,
-        rect.width(),
-        rect.height(),
-        &frame.pixels,
-      )?;
+      draw_frame_surface(&surface, width, height, &frame.pixels)?;
 
       unsafe {
         visual.SetContent(&surface)?;
@@ -179,14 +189,19 @@ impl WorkspaceAnimationDcompOverlay {
     }
 
     let rect = &old_frame.rect;
-    let width = rect.width();
+    let (width, height, _) = validate_frame_rect(rect)?;
     let start_offset_x = if direction < 0 { -(width as f32) } else { 0. };
     let end_offset_x = if direction < 0 { 0. } else { -(width as f32) };
+    let surface_width = width.checked_mul(2).ok_or_else(|| {
+      crate::Error::Platform(
+        "DComp workspace animation surface is too wide.".to_string(),
+      )
+    })?;
 
     let surface = unsafe {
       self.dcomp_device.CreateSurface(
-        (rect.width() * 2) as u32,
-        rect.height() as u32,
+        surface_width as u32,
+        height as u32,
         DXGI_FORMAT_B8G8R8A8_UNORM,
         DXGI_ALPHA_MODE_PREMULTIPLIED,
       )
@@ -194,8 +209,8 @@ impl WorkspaceAnimationDcompOverlay {
 
     draw_slide_surface(
       &surface,
-      rect.width(),
-      rect.height(),
+      width,
+      height,
       &old_frame.pixels,
       &new_frame.pixels,
       direction,
@@ -257,6 +272,11 @@ impl WorkspaceAnimationDcompOverlay {
 impl Drop for WorkspaceAnimationDcompOverlay {
   fn drop(&mut self) {
     unsafe {
+      let _ = self.visual.SetContent(None::<&IUnknown>);
+      let _ = self._target.SetRoot(None::<&IDCompositionVisual>);
+      let _ = self.dcomp_device.Commit();
+      self._d3d_context.ClearState();
+      self._d3d_context.Flush();
       let _ = DestroyWindow(self.hwnd);
     }
   }
@@ -324,7 +344,42 @@ fn create_d3d_device() -> crate::Result<(ID3D11Device, ID3D11DeviceContext)>
   ))
 }
 
+fn shared_dcomp_devices(
+) -> crate::Result<(ID3D11Device, ID3D11DeviceContext, IDCompositionDevice)>
+{
+  SHARED_DCOMP_DEVICES.with(|shared_devices| {
+    let mut shared_devices = shared_devices.borrow_mut();
+
+    if shared_devices.is_none() {
+      let (d3d_device, d3d_context) = create_d3d_device()?;
+      let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+      let dcomp_device: IDCompositionDevice =
+        unsafe { DCompositionCreateDevice(&dxgi_device) }?;
+
+      *shared_devices = Some(SharedDcompDevices {
+        d3d_device,
+        d3d_context,
+        dcomp_device,
+      });
+    }
+
+    let shared_devices = shared_devices.as_ref().ok_or_else(|| {
+      crate::Error::Platform(
+        "Failed to initialize shared DComp devices.".to_string(),
+      )
+    })?;
+
+    Ok((
+      shared_devices.d3d_device.clone(),
+      shared_devices.d3d_context.clone(),
+      shared_devices.dcomp_device.clone(),
+    ))
+  })
+}
+
 fn capture_rect_pixels(rect: &Rect) -> crate::Result<Vec<u8>> {
+  validate_frame_rect(rect)?;
+
   let screen_dc = unsafe { GetDC(HWND(0)) };
   if screen_dc.0 == 0 {
     return Err(crate::Error::Platform(
@@ -367,12 +422,13 @@ fn capture_rect_pixels_with_mem_dc(
   screen_dc: HDC,
   mem_dc: HDC,
 ) -> crate::Result<Vec<u8>> {
+  let (width, height, _) = validate_frame_rect(rect)?;
   let bitmap_info = BITMAPINFO {
     bmiHeader: BITMAPINFOHEADER {
       biSize: size_of::<BITMAPINFOHEADER>() as u32,
-      biWidth: rect.width(),
+      biWidth: width,
       // Negative height requests top-down pixels, which matches D2D.
-      biHeight: -rect.height(),
+      biHeight: -height,
       biPlanes: 1,
       biBitCount: 32,
       biCompression: BI_RGB.0,
@@ -419,14 +475,15 @@ fn capture_selected_dib_pixels(
   bitmap: HBITMAP,
   bits: *mut c_void,
 ) -> crate::Result<Vec<u8>> {
+  let (width, height, byte_len) = validate_frame_rect(rect)?;
   let old_object = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
   let blit_result = unsafe {
     BitBlt(
       mem_dc,
       0,
       0,
-      rect.width(),
-      rect.height(),
+      width,
+      height,
       screen_dc,
       rect.x(),
       rect.y(),
@@ -440,7 +497,6 @@ fn capture_selected_dib_pixels(
 
   blit_result?;
 
-  let byte_len = rect.width() as usize * rect.height() as usize * 4;
   let mut pixels = vec![0; byte_len];
   unsafe {
     copy_nonoverlapping(bits.cast::<u8>(), pixels.as_mut_ptr(), byte_len);
@@ -478,11 +534,12 @@ fn draw_frame_surface(
     )
   }?;
 
-  draw_frame_pixels(&render_target, width, height, pixels)?;
+  let draw_result =
+    draw_frame_pixels(&render_target, width, height, pixels);
+  let end_draw_result = unsafe { surface.EndDraw() };
 
-  unsafe {
-    surface.EndDraw()?;
-  }
+  draw_result?;
+  end_draw_result?;
 
   Ok(())
 }
@@ -518,18 +575,18 @@ fn draw_slide_surface(
     )
   }?;
 
-  draw_slide_pixels(
+  let draw_result = draw_slide_pixels(
     &render_target,
     width,
     height,
     old_pixels,
     new_pixels,
     direction,
-  )?;
+  );
+  let end_draw_result = unsafe { surface.EndDraw() };
 
-  unsafe {
-    surface.EndDraw()?;
-  }
+  draw_result?;
+  end_draw_result?;
 
   Ok(())
 }
@@ -540,6 +597,8 @@ fn draw_frame_pixels(
   height: i32,
   pixels: &[u8],
 ) -> crate::Result<()> {
+  validate_pixel_buffer(width, height, pixels)?;
+
   let bitmap_props = D2D1_BITMAP_PROPERTIES {
     pixelFormat: D2D1_PIXEL_FORMAT {
       format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -590,6 +649,9 @@ fn draw_slide_pixels(
   new_pixels: &[u8],
   direction: i32,
 ) -> crate::Result<()> {
+  validate_pixel_buffer(width, height, old_pixels)?;
+  validate_pixel_buffer(width, height, new_pixels)?;
+
   let bitmap_props = D2D1_BITMAP_PROPERTIES {
     pixelFormat: D2D1_PIXEL_FORMAT {
       format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -657,6 +719,61 @@ fn draw_slide_pixels(
   }
 
   Ok(())
+}
+
+fn validate_frame_rect(rect: &Rect) -> crate::Result<(i32, i32, usize)> {
+  let width = rect.width();
+  let height = rect.height();
+
+  if width <= 0 || height <= 0 {
+    return Err(crate::Error::Platform(format!(
+      "Invalid DComp workspace animation rect: {rect:?}."
+    )));
+  }
+
+  let pixel_count = (width as usize)
+    .checked_mul(height as usize)
+    .ok_or_else(|| {
+      crate::Error::Platform(
+        "DComp workspace animation frame size overflowed.".to_string(),
+      )
+    })?;
+
+  if pixel_count > MAX_FRAME_PIXELS {
+    return Err(crate::Error::Platform(format!(
+      "DComp workspace animation frame is too large: {width}x{height}."
+    )));
+  }
+
+  let byte_len =
+    pixel_count.checked_mul(BYTES_PER_PIXEL).ok_or_else(|| {
+      crate::Error::Platform(
+        "DComp workspace animation byte size overflowed.".to_string(),
+      )
+    })?;
+
+  Ok((width, height, byte_len))
+}
+
+fn validate_pixel_buffer(
+  width: i32,
+  height: i32,
+  pixels: &[u8],
+) -> crate::Result<()> {
+  let expected_len = (width as usize)
+    .checked_mul(height as usize)
+    .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL));
+
+  match expected_len {
+    Some(expected_len) if pixels.len() == expected_len => Ok(()),
+    Some(expected_len) => Err(crate::Error::Platform(format!(
+      "DComp workspace animation pixel buffer has {} bytes, expected {expected_len}.",
+      pixels.len()
+    ))),
+    None => Err(crate::Error::Platform(
+      "DComp workspace animation pixel buffer size overflowed.".to_string(),
+    )),
+  }
 }
 
 fn register_dcomp_overlay_class() {

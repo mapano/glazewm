@@ -47,8 +47,12 @@ pub fn detach_container(child_to_remove: Container) -> anyhow::Result<()> {
 
     // Adjust size of the siblings based on the freed up space.
     for sibling in &tiling_siblings {
-      let resize_factor =
-        (sibling.tiling_size() - MIN_TILING_SIZE) / available_size;
+      #[allow(clippy::cast_precision_loss)]
+      let resize_factor = if available_size > 0.0 {
+        (sibling.tiling_size() - MIN_TILING_SIZE) / available_size
+      } else {
+        1.0 / tiling_siblings.len() as f32
+      };
 
       let size_delta = resize_factor * child_to_remove.tiling_size();
       sibling.set_tiling_size(sibling.tiling_size() + size_delta);
@@ -56,4 +60,39 @@ pub fn detach_container(child_to_remove: Container) -> anyhow::Result<()> {
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::detach_container;
+  use crate::{
+    models::{Container, TilingWindow, Workspace},
+    traits::{CommonGetters, TilingSizeGetters, MIN_TILING_SIZE},
+  };
+
+  #[test]
+  fn detaching_tiling_container_expands_min_sized_siblings_evenly() {
+    let removed = TilingWindow::mock()
+      .tiling_size(1.0 - (MIN_TILING_SIZE * 2.0))
+      .call();
+    let first_remaining =
+      TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let second_remaining =
+      TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![
+        removed.clone().into(),
+        first_remaining.clone().into(),
+        second_remaining.clone().into(),
+      ])
+      .call();
+
+    detach_container(Container::from(removed)).unwrap();
+
+    assert_eq!(workspace.tiling_children().count(), 2);
+    assert!(first_remaining.tiling_size().is_finite());
+    assert!(second_remaining.tiling_size().is_finite());
+    assert!((first_remaining.tiling_size() - 0.5).abs() < f32::EPSILON);
+    assert!((second_remaining.tiling_size() - 0.5).abs() < f32::EPSILON);
+  }
 }

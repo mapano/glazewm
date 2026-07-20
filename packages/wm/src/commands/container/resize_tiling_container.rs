@@ -38,11 +38,49 @@ pub fn resize_tiling_container(
     // Get percentage of resize that affects this container. Siblings are
     // resized in proportion to their current size (i.e. larger containers
     // are shrunk more).
-    let resize_factor =
-      (sibling.tiling_size() - MIN_TILING_SIZE) / available_size;
+    #[allow(clippy::cast_precision_loss)]
+    let resize_factor = if available_size > 0.0 {
+      (sibling.tiling_size() - MIN_TILING_SIZE) / available_size
+    } else {
+      1.0 / tiling_siblings.len() as f32
+    };
 
     let size_delta = resize_factor * size_delta;
 
     sibling.set_tiling_size(sibling.tiling_size() - size_delta);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::resize_tiling_container;
+  use crate::{
+    models::{TilingContainer, TilingWindow, Workspace},
+    traits::{TilingSizeGetters, MIN_TILING_SIZE},
+  };
+
+  #[test]
+  fn resizing_tiling_container_does_not_nan_min_sized_siblings() {
+    let resized = TilingWindow::mock()
+      .tiling_size(1.0 - (MIN_TILING_SIZE * 2.0))
+      .call();
+    let first_sibling =
+      TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let second_sibling =
+      TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let _workspace = Workspace::mock()
+      .tiling_containers(vec![
+        resized.clone().into(),
+        first_sibling.clone().into(),
+        second_sibling.clone().into(),
+      ])
+      .call();
+
+    resize_tiling_container(&TilingContainer::from(resized), 0.9);
+
+    assert!(first_sibling.tiling_size().is_finite());
+    assert!(second_sibling.tiling_size().is_finite());
+    assert!((first_sibling.tiling_size() - 0.05).abs() < f32::EPSILON);
+    assert!((second_sibling.tiling_size() - 0.05).abs() < f32::EPSILON);
   }
 }

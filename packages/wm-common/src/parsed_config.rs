@@ -209,6 +209,10 @@ pub struct WindowBehaviorConfig {
   /// New windows are created in this state whenever possible.
   pub initial_state: InitialWindowState,
 
+  /// Workspace where windows that open in borderless fullscreen are
+  /// placed.
+  pub borderless_fullscreen_workspace: Option<String>,
+
   /// Method used when inserting new tiling windows into the layout tree.
   pub tiling_method: TilingMethod,
 

@@ -313,6 +313,10 @@ window_behavior:
   # Allowed values: 'tiling', 'floating'.
   initial_state: "tiling"
 
+  # Optional workspace where windows that open in borderless fullscreen are
+  # placed. The workspace name must exist in the `workspaces` list.
+  borderless_fullscreen_workspace: "games"
+
   # Sets the default options for when a new window is created. This also
   # changes the defaults for when the state change commands, like
   # `set-floating`, are used without any flags.

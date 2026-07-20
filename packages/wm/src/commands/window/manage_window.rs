@@ -1,8 +1,8 @@
 use anyhow::Context;
 use tracing::info;
 use wm_common::{
-  try_warn, TilingDirection, TilingMethod, WindowRuleEvent, WindowState,
-  WmEvent,
+  try_warn, FullscreenStateConfig, TilingDirection, TilingMethod,
+  WindowRuleEvent, WindowState, WmEvent,
 };
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
@@ -48,9 +48,27 @@ pub fn manage_window(
     config
   ));
 
+  let target_workspace = window.workspace().context("No workspace.")?;
+  let displayed_workspace = window
+    .monitor()
+    .and_then(|monitor| monitor.displayed_workspace());
+
   // Set the newly added window as focus descendant. This means the window
   // rules will be run as if the window is focused.
   set_focused_descendant(&window.clone().into(), None);
+
+  if let Some(displayed_workspace) = displayed_workspace {
+    if displayed_workspace.id() != target_workspace.id() {
+      state
+        .pending_sync
+        .queue_workspace_transition(
+          displayed_workspace.clone(),
+          target_workspace.clone(),
+        )
+        .queue_container_to_redraw(displayed_workspace)
+        .queue_container_to_redraw(target_workspace.clone());
+    }
+  }
 
   // Window might be detached if `ignore` command has been invoked.
   let updated_window = run_window_rules(
@@ -180,24 +198,37 @@ fn create_window(
     .context("No nearest workspace.")?;
 
   let gaps_config = config.value.gaps.clone();
-  let window_state =
+  let borderless_fullscreen_workspace =
+    borderless_fullscreen_workspace_name(
+      &native_properties,
+      &nearest_workspace,
+      config,
+    )?;
+  let mut window_state =
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
-  let initial_workspace = if target_parent.is_none() {
-    initial_workspace_from_rules(&native_properties, state, config)?
-  } else {
-    None
-  };
+  if borderless_fullscreen_workspace.is_some() {
+    window_state = force_unmaximized_fullscreen(window_state, config);
+  }
+  let initial_workspace =
+    if let Some(workspace_name) = borderless_fullscreen_workspace {
+      Some(workspace_from_name(&workspace_name, state, config)?)
+    } else if target_parent.is_none() {
+      initial_workspace_from_rules(&native_properties, state, config)?
+    } else {
+      None
+    };
 
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, insert it using the configured tiling method.
-  let insertion_target = match target_parent {
-    Some(parent) => WindowInsertionTarget::AtIndex {
+  let insertion_target = if let (Some(parent), None) =
+    (target_parent, initial_workspace.clone())
+  {
+    WindowInsertionTarget::AtIndex {
       target_parent: parent,
       target_index: 0,
-    },
-    None => {
-      insertion_target(&window_state, state, config, initial_workspace)?
     }
+  } else {
+    insertion_target(&window_state, state, config, initial_workspace)?
   };
 
   let target_workspace = insertion_target.target_workspace()?;
@@ -431,11 +462,67 @@ fn initial_workspace_from_rules(
     return Ok(None);
   };
 
-  if state.workspace_by_name(&workspace_name).is_none() {
-    activate_workspace(Some(&workspace_name), None, state, config)?;
+  Ok(Some(workspace_from_name(&workspace_name, state, config)?))
+}
+
+fn workspace_from_name(
+  workspace_name: &str,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<Workspace> {
+  if state.workspace_by_name(workspace_name).is_none() {
+    activate_workspace(Some(workspace_name), None, state, config)?;
   }
 
-  Ok(state.workspace_by_name(&workspace_name))
+  state.workspace_by_name(workspace_name).with_context(|| {
+    format!("Workspace '{workspace_name}' was not activated.")
+  })
+}
+
+fn borderless_fullscreen_workspace_name(
+  native_properties: &NativeWindowProperties,
+  nearest_workspace: &Workspace,
+  config: &UserConfig,
+) -> anyhow::Result<Option<String>> {
+  let Some(workspace_name) =
+    &config.value.window_behavior.borderless_fullscreen_workspace
+  else {
+    return Ok(None);
+  };
+
+  // Native maximized windows are already handled as regular fullscreen.
+  if native_properties.is_maximized {
+    return Ok(None);
+  }
+
+  // Match the same geometry heuristic used when initially classifying
+  // windows as fullscreen.
+  let is_borderless_fullscreen = native_properties
+    .frame
+    .inset(1)
+    .contains_rect(&nearest_workspace.max_workspace_rect()?);
+
+  Ok(is_borderless_fullscreen.then(|| workspace_name.clone()))
+}
+
+fn force_unmaximized_fullscreen(
+  window_state: WindowState,
+  config: &UserConfig,
+) -> WindowState {
+  let fullscreen_state = match window_state {
+    WindowState::Fullscreen(fullscreen_state) => fullscreen_state,
+    _ => config
+      .value
+      .window_behavior
+      .state_defaults
+      .fullscreen
+      .clone(),
+  };
+
+  WindowState::Fullscreen(FullscreenStateConfig {
+    maximized: false,
+    ..fullscreen_state
+  })
 }
 
 fn attach_window_container(
@@ -488,16 +575,122 @@ fn bsp_split_direction(
 
 #[cfg(test)]
 mod tests {
-  use wm_common::{GapsConfig, TilingDirection};
+  use wm_common::{
+    FullscreenStateConfig, GapsConfig, TilingDirection, WindowState,
+  };
   use wm_platform::Rect;
 
-  use super::attach_bsp_container;
+  use super::{
+    attach_bsp_container, borderless_fullscreen_workspace_name,
+    force_unmaximized_fullscreen,
+  };
   use crate::{
     models::{
-      Container, Monitor, TilingContainer, TilingWindow, Workspace,
+      Container, Monitor, NativeWindowProperties, TilingContainer,
+      TilingWindow, Workspace,
     },
     traits::{CommonGetters, TilingDirectionGetters, TilingSizeGetters},
+    user_config::UserConfig,
   };
+
+  fn config_with_borderless_fullscreen_workspace() -> UserConfig {
+    let path = std::env::temp_dir().join(format!(
+      "glazewm-borderless-fullscreen-test-{}-{}.yaml",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+
+    std::fs::write(
+      &path,
+      r#"
+window_behavior:
+  borderless_fullscreen_workspace: 'games'
+workspaces:
+  - name: '1'
+  - name: 'games'
+"#,
+    )
+    .unwrap();
+
+    let config = UserConfig::new(Some(path.clone())).unwrap();
+    std::fs::remove_file(path).unwrap();
+    config
+  }
+
+  fn workspace_with_rect(rect: Rect) -> Workspace {
+    let workspace = Workspace::mock().call();
+    let _monitor = Monitor::mock()
+      .bounds(rect.clone())
+      .working_area(rect)
+      .workspaces(vec![workspace.clone()])
+      .call();
+
+    workspace
+  }
+
+  #[test]
+  fn detects_borderless_fullscreen_workspace_for_oversized_window() {
+    let config = config_with_borderless_fullscreen_workspace();
+    let workspace = workspace_with_rect(Rect::from_xy(0, 0, 1200, 800));
+    let native_properties = NativeWindowProperties::mock()
+      .frame(Rect::from_xy(-2, -2, 1204, 804))
+      .call();
+
+    let target_workspace = borderless_fullscreen_workspace_name(
+      &native_properties,
+      &workspace,
+      &config,
+    )
+    .unwrap();
+
+    assert_eq!(target_workspace, Some("games".to_string()));
+  }
+
+  #[test]
+  fn ignores_native_maximized_window_for_borderless_workspace() {
+    let config = config_with_borderless_fullscreen_workspace();
+    let workspace = workspace_with_rect(Rect::from_xy(0, 0, 1200, 800));
+    let native_properties = NativeWindowProperties::mock()
+      .frame(Rect::from_xy(-2, -2, 1204, 804))
+      .is_maximized(true)
+      .call();
+
+    let target_workspace = borderless_fullscreen_workspace_name(
+      &native_properties,
+      &workspace,
+      &config,
+    )
+    .unwrap();
+
+    assert_eq!(target_workspace, None);
+  }
+
+  #[test]
+  fn borderless_workspace_forces_unmaximized_fullscreen() {
+    let config = config_with_borderless_fullscreen_workspace();
+    let window_state = force_unmaximized_fullscreen(
+      WindowState::Fullscreen(
+        config
+          .value
+          .window_behavior
+          .state_defaults
+          .fullscreen
+          .clone(),
+      ),
+      &config,
+    );
+
+    assert_eq!(
+      window_state,
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      })
+    );
+  }
 
   #[test]
   fn bsp_insert_splits_wide_leaf_horizontally() {
