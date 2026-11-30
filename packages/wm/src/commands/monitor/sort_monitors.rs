@@ -1,4 +1,5 @@
 use crate::{
+  commands::container::reorder_children,
   models::RootContainer,
   traits::{CommonGetters, PositionGetters},
 };
@@ -26,10 +27,11 @@ pub fn sort_monitors(root: &RootContainer) -> anyhow::Result<()> {
     }
   });
 
-  *root.borrow_children_mut() = monitors_with_rect
-    .into_iter()
-    .map(|(monitor, _)| monitor.into())
-    .collect();
-
-  Ok(())
+  reorder_children(
+    &root.as_container(),
+    monitors_with_rect
+      .into_iter()
+      .map(|(monitor, _)| monitor.into())
+      .collect(),
+  )
 }

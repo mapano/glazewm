@@ -817,7 +817,7 @@ impl WindowManager {
           );
           target
         };
-        crate::layout::swap(&subject_container, &target)?;
+        crate::commands::container::swap(&subject_container, &target)?;
         state
           .pending_sync
           .queue_container_to_redraw(state.root_container.clone());

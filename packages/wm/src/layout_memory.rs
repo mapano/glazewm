@@ -13,6 +13,10 @@ use wm_common::{TilingDirection, WindowState};
 use wm_platform::Rect;
 
 use crate::{
+  commands::container::{
+    attach_container_with_saved_size, clear_descendants,
+    normalize_tiling_sizes, prune_empty_splits,
+  },
   models::{Container, SplitContainer, WindowContainer, Workspace},
   traits::{
     CommonGetters, TilingDirectionGetters, TilingSizeGetters,
@@ -689,13 +693,8 @@ pub fn restore(
       }
     }
     workspace.set_layout_locked(false)?;
-    // Clear original links before rebuilding; state is guarded by a
-    // checkpoint.
-    for child in workspace.children() {
-      *child.borrow_parent_mut() = None;
-    }
-    workspace.borrow_children_mut().clear();
-    workspace.borrow_child_focus_order_mut().clear();
+    // Detach original leaves so restoration can reuse their containers.
+    clear_descendants(&workspace.as_container());
   }
   for layout in &snapshot.workspaces {
     let Some(workspace) = state.workspace_by_name(&layout.name) else {
@@ -705,13 +704,12 @@ pub fn restore(
     for node in &layout.children {
       if let Some(child) = rebuild(node, &matches, config, layout.locked)?
       {
-        link(&workspace.clone().into(), &child);
+        attach_container_with_saved_size(&child, &workspace.as_container())?;
       }
     }
-    normalize(&workspace.clone().into());
+    normalize_tiling_sizes(&workspace.as_container());
     if let Some(extra) = extras.get(&layout.name) {
       for window in extra {
-        *window.borrow_parent_mut() = None;
         let window = if layout.locked && window.is_tiling_window() {
           WindowContainer::NonTilingWindow(
             window
@@ -757,14 +755,13 @@ pub fn restore(
         )?;
       }
     }
-    normalize(&workspace.clone().into());
+    normalize_tiling_sizes(&workspace.as_container());
     workspace.set_layout_locked(layout.locked)?;
     if layout.locked {
       workspace.set_locked_layout_template(layout.clone());
     }
   }
-  // Remove stale references to matched windows in workspaces absent from
-  // save.
+  // Clean up empty splits in workspaces outside the saved layout.
   for workspace in state.workspaces() {
     if snapshot
       .workspaces
@@ -773,8 +770,7 @@ pub fn restore(
     {
       continue;
     }
-    prune_moved(&workspace.clone().into());
-    normalize(&workspace.into());
+    prune_empty_splits(&workspace.into())?;
   }
   state
     .pending_sync
@@ -945,12 +941,6 @@ pub fn restore_later_window(
   Ok(())
 }
 
-fn link(parent: &Container, child: &Container) {
-  *child.borrow_parent_mut() = Some(parent.clone());
-  parent.borrow_children_mut().push_back(child.clone());
-  parent.borrow_child_focus_order_mut().push_back(child.id());
-}
-
 fn rebuild(
   node: &LayoutNode,
   matches: &HashMap<Uuid, WindowContainer>,
@@ -1006,47 +996,12 @@ fn rebuild(
   split.set_tiling_size(node.size);
   for child in &node.children {
     if let Some(child) = rebuild(child, matches, config, locked)? {
-      link(&split.clone().into(), &child);
+      attach_container_with_saved_size(&child, &split.as_container())?;
     }
   }
   if split.child_count() == 0 {
     return Ok(None);
   }
-  normalize(&split.clone().into());
+  normalize_tiling_sizes(&split.as_container());
   Ok(Some(split.into()))
-}
-
-fn normalize(parent: &Container) {
-  let tiling = parent.tiling_children().collect::<Vec<_>>();
-  let total = tiling
-    .iter()
-    .map(TilingSizeGetters::tiling_size)
-    .sum::<f32>();
-  for child in tiling {
-    child.set_tiling_size(child.tiling_size() / total);
-  }
-}
-
-fn prune_moved(parent: &Container) {
-  for child in parent.children() {
-    prune_moved(&child);
-  }
-  let retained = parent
-    .children()
-    .into_iter()
-    .filter(|c| {
-      c.parent().as_ref() == Some(parent)
-        && (!c.is_split() || c.has_children())
-    })
-    .collect();
-  *parent.borrow_children_mut() = retained;
-  let ids = parent
-    .children()
-    .iter()
-    .map(CommonGetters::id)
-    .collect::<HashSet<_>>();
-  parent
-    .borrow_child_focus_order_mut()
-    .retain(|id| ids.contains(id));
-  normalize(parent);
 }

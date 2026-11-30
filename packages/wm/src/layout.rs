@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use anyhow::{ensure, Context};
 
 use crate::{
+  commands::container::{can_parent, clear_descendants},
   models::Container,
   traits::{CommonGetters, TilingSizeGetters},
 };
@@ -46,17 +47,7 @@ impl TreeCheckpoint {
   pub fn restore(self) {
     // Break links of newly created nodes too; they must not retain stale
     // parents or reference cycles after rollback or preview simulation.
-    let mut visited = HashSet::new();
-    let mut pending = vec![self.root];
-    while let Some(node) = pending.pop() {
-      if !visited.insert(node.id()) {
-        continue;
-      }
-      pending.extend(node.children());
-      node.borrow_children_mut().clear();
-      node.borrow_child_focus_order_mut().clear();
-      *node.borrow_parent_mut() = None;
-    }
+    clear_descendants(&self.root);
     for restore in self.restore {
       restore();
     }
@@ -84,20 +75,7 @@ pub fn validate(root: &Container) -> anyhow::Result<()> {
         "Child/parent mismatch: {}",
         child.id()
       );
-      let valid_kind = match &node {
-        Container::Root(_) => child.is_monitor(),
-        Container::Monitor(_) => child.is_workspace(),
-        Container::Workspace(_) => {
-          child.is_split()
-            || child.is_tiling_window()
-            || child.is_non_tiling_window()
-        }
-        Container::Split(_) => {
-          child.is_split() || child.is_tiling_window()
-        }
-        _ => false,
-      };
-      ensure!(valid_kind, "Invalid parent kind for {}", child.id());
+      ensure!(can_parent(&node, child), "Invalid parent kind for {}", child.id());
     }
     let focus = node.borrow_child_focus_order();
     let focus_ids = focus.iter().copied().collect::<HashSet<_>>();
@@ -142,48 +120,6 @@ pub fn validate(root: &Container) -> anyhow::Result<()> {
     }
     pending.extend(children);
   }
-  Ok(())
-}
-
-/// Exchanges two leaves without changing either slot's geometry.
-pub fn swap(first: &Container, second: &Container) -> anyhow::Result<()> {
-  ensure!(
-    first.is_tiling_window() && second.is_tiling_window(),
-    "Swap requires two tiling windows."
-  );
-  if first.id() == second.id() {
-    return Ok(());
-  }
-  ensure!(
-    !first.workspace().is_some_and(|w| w.is_layout_locked())
-      && !second.workspace().is_some_and(|w| w.is_layout_locked()),
-    "Workspace layout is locked."
-  );
-  let a = first.parent().context("No first parent.")?;
-  let b = second.parent().context("No second parent.")?;
-  let (ai, bi) = (first.index(), second.index());
-  let (asize, bsize) = (
-    first.as_tiling_container()?.tiling_size(),
-    second.as_tiling_container()?.tiling_size(),
-  );
-  a.borrow_children_mut()[ai] = second.clone();
-  b.borrow_children_mut()[bi] = first.clone();
-  if a.id() != b.id() {
-    for id in a.borrow_child_focus_order_mut().iter_mut() {
-      if *id == first.id() {
-        *id = second.id();
-      }
-    }
-    for id in b.borrow_child_focus_order_mut().iter_mut() {
-      if *id == second.id() {
-        *id = first.id();
-      }
-    }
-  }
-  *first.borrow_parent_mut() = Some(b);
-  *second.borrow_parent_mut() = Some(a);
-  first.as_tiling_container()?.set_tiling_size(bsize);
-  second.as_tiling_container()?.set_tiling_size(asize);
   Ok(())
 }
 

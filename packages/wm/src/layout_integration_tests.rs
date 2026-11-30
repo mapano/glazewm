@@ -763,7 +763,7 @@ fn randomized_swaps_and_rollbacks_preserve_tree() {
   for _ in 0..1000 {
     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
     let saved = TreeCheckpoint::capture(&root).unwrap();
-    layout::swap(&a.clone().into(), &b.clone().into()).unwrap();
+    crate::commands::container::swap(&a.clone().into(), &b.clone().into()).unwrap();
     if seed & 1 == 0 {
       a.set_tiling_size(f32::NAN);
       saved.restore();
@@ -878,7 +878,7 @@ fn serialization_roundtrip_and_bounded_history() {
   let mut memory = layout_memory::LayoutMemory::default();
   for _ in 0..230 {
     let before = LayoutSnapshot::capture(&state);
-    layout::swap(&a.clone().into(), &b.clone().into()).unwrap();
+    crate::commands::container::swap(&a.clone().into(), &b.clone().into()).unwrap();
     memory.record(before, &LayoutSnapshot::capture(&state), "swap".into());
   }
   assert_eq!(memory.undo.len(), 50);
