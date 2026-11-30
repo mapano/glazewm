@@ -26,8 +26,28 @@ jobs:
           toolchain: nightly
       - uses: swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3
 
-      - name: Run Rust tests
+      - name: Run Windows Rust tests
+        if: matrix.platform == 'windows-latest'
         run: cargo test --locked --no-fail-fast ${{ matrix.scope }}
+
+      - name: Run macOS Rust tests
+        if: matrix.platform == 'macos-15-intel'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/glazewm-cargo-test.log"
+          if cargo test --locked --no-fail-fast ${{ matrix.scope }} 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          while IFS= read -r line; do
+            printf '::error::%s\n' "${line//%/%25}"
+          done < <(grep -E '^(error(\[[^]]+\])?:|test .*FAILED|thread .*panicked|dyld)|ld: |Undefined symbols' "$log" | tail -n 8)
+          {
+            echo '### macOS Rust tests failed'
+            echo '```text'
+            tail -n 80 "$log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
       - name: Test game assignment configuration
         if: ${{ always() && matrix.platform == 'windows-latest' }}
