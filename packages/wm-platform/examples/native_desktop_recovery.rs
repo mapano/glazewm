@@ -1,7 +1,10 @@
+#[cfg(target_os = "windows")]
 use wm_platform::{NativeWindow, NativeWindowWindowsExt};
+#[cfg(target_os = "windows")]
 use windows::Win32::{Foundation::{BOOL, HWND, LPARAM}, UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible}};
 
 /// Enumerates native desktop membership, or moves explicitly listed handles.
+#[cfg(target_os = "windows")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   let args: Vec<_> = std::env::args().collect();
   if args.get(1).map(String::as_str) == Some("keep-two") {
@@ -89,3 +92,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   }
   Ok(())
 }
+
+#[cfg(not(target_os = "windows"))]
+fn main() {}

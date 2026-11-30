@@ -1,11 +1,14 @@
 //! Regression checks on a message-only fixture; never shows user windows or
 //! switches desktops. Separate writer/reader processes simulate WM restart.
+#[cfg(target_os = "windows")]
 use wm_platform::{NativeWindow, NativeWindowWindowsExt};
+#[cfg(target_os = "windows")]
 use windows::{core::w, Win32::{Foundation::{HWND, HINSTANCE}, UI::WindowsAndMessaging::{
   CreateWindowExW, DestroyWindow, RemovePropW, HWND_MESSAGE,
   WINDOW_EX_STYLE, WINDOW_STYLE,
 }}};
 
+#[cfg(target_os = "windows")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   let args: Vec<_> = std::env::args().collect();
   if args.get(1).map(String::as_str) == Some("desktops") {
@@ -60,3 +63,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   println!("PASS: unknown ownership and destroyed windows are rejected");
   Ok(())
 }
+
+#[cfg(not(target_os = "windows"))]
+fn main() {}

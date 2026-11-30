@@ -22,18 +22,32 @@ mod prelude {
 ///
 /// Accepts a defaults block of attributes to be added to every subenum
 /// ```
+/// # #[derive(wm_macros::SubEnum)]
 /// #[subenum(defaults, {
 ///   /// Subenum of [X]
 ///   #[derive(Clone, Debug)]
 /// })]
+/// # #[subenum(Numeric, {})]
+/// # enum X {
+/// #   #[subenum(Numeric)]
+/// #   Length(u32),
+/// # }
+/// # assert_eq!(format!("{:?}", Numeric::Length(42).clone()), "Length(42)");
 /// ```
 ///
 /// And any number of subenum declarations, which are defined as
 /// ```
+/// # #[derive(wm_macros::SubEnum)]
+/// # #[subenum(defaults, { #[derive(Clone, Debug)] })]
 /// #[subenum(SubenumName, {
 ///   /// Subset of [X] that can be checked for equality.
 ///   #[derive(PartialEq)] // Will also derive [Clone] and [Debug] from the defaults block
 /// })]
+/// # enum X {
+/// #   #[subenum(SubenumName)]
+/// #   Length(u32),
+/// # }
+/// # assert_eq!(SubenumName::Length(42).clone(), SubenumName::Length(42));
 /// ```
 ///
 /// # Example

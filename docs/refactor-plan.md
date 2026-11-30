@@ -29,7 +29,7 @@ Przebudowę warto prowadzić małymi zmianami, od testów regresji i granicy mi�
 
 | Etap | Zadanie | Zakres i warunek ukończenia |
 | --- | --- | --- |
-| 0 · Baza | **T01 · Wykonywanie testów w CI** | Windows uruchamia cały workspace, macOS uruchamia pakiety bez zależności od fixture rdzenia. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. Workflow dodany, wynik runnerów pozostaje do sprawdzenia. |
+| 0 · Baza | **T01 · Wykonywanie testów w CI** | Windows uruchamia cały workspace. macOS uruchamia pakiety bez zależności od fixture rdzenia. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. Warunkiem zamknięcia jest udany przebieg na obu runnerach. |
 | 0 · Baza | **T02 · Fixture rzeczywistej sesji** | Skrypty przyjmują ścieżkę do zbudowanego CLI i korzystają z tymczasowego profilu WM oraz własnych okien. Scenariusz zamyka fixture i zachowuje raport także po niepowodzeniu. Oddzielnie uruchamia się opóźnione przyjęcie okna, Praca/Gry i odzyskanie po awarii. |
 | 0 · Baza | **T03 · Sprawdzalny rdzeń na macOS** | Zastąpić zerowane makiety bezpiecznymi wartościami modelu. Oddzielić fixture Win32 od testów platformowo niezależnych, poprawić warunkową kompilację przykładów i włączyć `-p wm` do CI po udanym przebiegu. Zostawić watcher w zakresie Windows. |
 | 1 · Model | **T04 · Jedno API modyfikacji drzewa** | Scentralizować sprawdzanie rodzica, aktualizację kolejności fokusu i proporcji w attach/detach/move/replace/flatten. Testy obejmują zamianę ostatniego dziecka splitu, duże płaskie grupy, blokadę układu, zagnieżdżone BSP i błędny ruch bez częściowej zmiany. |
@@ -65,6 +65,12 @@ T02 i T03 można prowadzić równolegle. T04–T06 można wdrażać kolejno po T
 | Skrypty i fixture | Test zapisu przypisań przeszedł na tymczasowym YAML w PowerShell 7 i Windows PowerShell. Parser PowerShell przyjął 10 skryptów. Oba programy C# do scenariuszy natywnych skompilowały się. |
 | Clippy i format | Clippy dla wszystkich pakietów i targetów skończył się z ostrzeżeniami. Zmodyfikowane pliki Rust przechodzą `rustfmt --check`. Globalny check formatu nadal zgłasza różnice w 26 plikach. |
 | Pulpit i CI | Jawna próba testu monitora zakończyła się komunikatem `Window not found`. Sesja uruchomieniowa nie zwróciła widocznych okien. Przełączanie rzeczywistych pulpitów, sprzątanie po awarii, animacje GPU, instalator i macOS wymagają własnego przebiegu. YAML nowego workflow został lokalnie sparsowany. |
+
+### T01 — uruchomienie CI
+
+Na `nightly-2026-11-30` dwa przykłady dokumentacyjne `SubEnum` kończyły się błędem składni, bo zawierały atrybut bez deklaracji typu. Po uzupełnieniu przykładów cały workspace Windows zaliczył ponownie 171 testów. Na `x86_64-apple-darwin` sprawdzenie kompilacji wszystkich celów z zakresu workflow przeszło po dodaniu warunków platformowych do przykładów Win32.
+
+Pierwszy przebieg utracił runnera macOS ARM64 z powodu braku dostępnych maszyn. Workflow testów używa teraz `macos-15-intel`. [Pierwszy przebieg GitHub Actions](https://github.com/mapano/glazewm/actions/runs/46391520480)
 
 ## Uruchamianie
 
