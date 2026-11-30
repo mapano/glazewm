@@ -31,7 +31,7 @@ Przebudowę warto prowadzić małymi zmianami, od testów regresji i granicy mi�
 | --- | --- | --- |
 | 0 · Baza | **T01 · Wykonywanie testów w CI** | **Zakończone.** Windows uruchamia cały workspace. macOS uruchamia pakiety bez zależności od fixture rdzenia. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. [Oba runnery zaliczone](https://github.com/mapano/glazewm/actions/runs/46401490714). |
 | 0 · Baza | **T02 · Fixture rzeczywistej sesji** | Skrypty przyjmują ścieżkę do zbudowanego CLI i korzystają z tymczasowego profilu WM oraz własnych okien. Scenariusz zamyka fixture i zachowuje raport także po niepowodzeniu. Oddzielnie uruchamia się opóźnione przyjęcie okna, Praca/Gry i odzyskanie po awarii. |
-| 0 · Baza | **T03 · Sprawdzalny rdzeń na macOS** | Zastąpić zerowane makiety bezpiecznymi wartościami modelu. Oddzielić fixture Win32 od testów platformowo niezależnych, poprawić warunkową kompilację przykładów i włączyć `-p wm` do CI po udanym przebiegu. Zostawić watcher w zakresie Windows. |
+| 0 · Baza | **T03 · Sprawdzalny rdzeń na macOS** | **Zakończone.** Makiety macOS nie tworzą obiektów AppKit ani AX. Testy modelu i IPC działają także na macOS, a osobne przypadki sprawdzają ukrywanie przez DWM na Windows i przesuwanie okna poza widoczny obszar na macOS. CI obejmuje `wm` na macOS Intel. Kompilacja zakresu CI przeszła też dla Apple Silicon. [Zaliczony przebieg](https://github.com/mapano/glazewm/actions/runs/46408816262). |
 | 1 · Model | **T04 · Jedno API modyfikacji drzewa** | Scentralizować sprawdzanie rodzica, aktualizację kolejności fokusu i proporcji w attach/detach/move/replace/flatten. Testy obejmują zamianę ostatniego dziecka splitu, duże płaskie grupy, blokadę układu, zagnieżdżone BSP i błędny ruch bez częściowej zmiany. |
 | 1 · Model | **T05 · Granica zatwierdzania i efektów** | Wyodrębnić transakcję modelu i wynik synchronizacji. Testy wstrzykują błąd przed zatwierdzeniem i po nim. Porównują drzewo, konfigurację, historię, zdarzenia i zachowanie ponowionego polecenia. Zdefiniować, co klient IPC otrzymuje przy poprawnym modelu i niedokończonej synchronizacji. |
 | 1 · Model | **T06 · Zapis układu i przywracanie** | Wydzielić schemat, dopasowanie tożsamości, plan przywrócenia i zapis pliku. Testy obejmują stare wersje, konflikt tożsamości, opóźnione okno, nieznany monitor i awarię zapisu przed podmianą. Stary zapis daje ten sam układ w testach przed i po refaktoryzacji. |
@@ -90,5 +90,5 @@ Ostatnia komenda wymaga sesji z widocznym oknem aplikacji. Skrypty [verify-game-
 Na macOS obecny zakres automatyzacji:
 
 ```sh
-cargo test --locked --no-fail-fast -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
+cargo test --locked --no-fail-fast -p wm -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
 ```
