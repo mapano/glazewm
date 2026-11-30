@@ -19,7 +19,11 @@ pub struct IpcClient {
 impl IpcClient {
   /// Sends the WebSocket closing handshake before dropping a short client.
   pub async fn close(&mut self) -> anyhow::Result<()> {
-    self.stream.close(None).await.context("Failed to close IPC connection.")
+    self
+      .stream
+      .close(None)
+      .await
+      .context("Failed to close IPC connection.")
   }
   pub async fn connect() -> anyhow::Result<Self> {
     let server_addr = format!("ws://127.0.0.1:{DEFAULT_IPC_PORT}");
@@ -44,17 +48,26 @@ impl IpcClient {
 
   /// Waits and returns the next reply from the IPC server.
   pub async fn next_message(&mut self) -> anyhow::Result<ServerMessage> {
-    let response = self
-      .stream
-      .next()
-      .await
-      .context("Failed to receive response.")?
-      .context("Invalid response message.")?;
+    loop {
+      let response = self
+        .stream
+        .next()
+        .await
+        .context("IPC connection closed before a response.")?
+        .context("Failed to receive response.")?;
 
-    let json_response =
-      serde_json::from_str::<ServerMessage>(response.to_text()?)?;
-
-    Ok(json_response)
+      match response {
+        Message::Text(_) | Message::Binary(_) => {
+          return Ok(serde_json::from_str(response.to_text()?)?);
+        }
+        Message::Ping(_) => self.stream.flush().await?,
+        Message::Close(_) => {
+          self.stream.flush().await?;
+          anyhow::bail!("IPC connection closed before a response.");
+        }
+        _ => {}
+      }
+    }
   }
 
   pub async fn client_response(
@@ -85,5 +98,72 @@ impl IpcClient {
     }
 
     None
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::Duration;
+
+  use serde_json::json;
+  use tokio::{net::TcpListener, time::timeout};
+  use tokio_tungstenite::accept_async;
+
+  use super::*;
+
+  #[tokio::test]
+  async fn response_wait_survives_ping_and_skips_unrelated_replies(
+  ) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let server = async {
+      let (tcp, _) = listener.accept().await?;
+      let mut socket = accept_async(tcp).await?;
+      let request = socket.next().await.context("Missing request.")??;
+      assert_eq!(request.to_text()?, "query paused");
+
+      socket.send(Message::Ping(vec![7].into())).await?;
+      let pong = socket.next().await.context("Missing pong.")??;
+      assert_eq!(pong, Message::Pong(vec![7].into()));
+
+      for (command, data) in
+        [("query other", false), ("query paused", true)]
+      {
+        socket
+          .send(Message::Text(
+            json!({
+              "messageType": "client_response",
+              "clientMessage": command,
+              "success": true,
+              "data": data,
+            })
+            .to_string()
+            .into(),
+          ))
+          .await?;
+      }
+      anyhow::Ok(())
+    };
+    let client = async {
+      let (stream, _) = connect_async(format!("ws://{address}")).await?;
+      let mut client = IpcClient { stream };
+      client.send("query paused").await?;
+      let reply = client
+        .client_response("query paused")
+        .await
+        .context("Missing query response.")?;
+      assert!(reply.success);
+      assert!(matches!(
+        reply.data,
+        Some(wm_common::ClientResponseData::Paused(true))
+      ));
+      anyhow::Ok(())
+    };
+
+    timeout(Duration::from_secs(5), async {
+      tokio::try_join!(server, client)
+    })
+    .await??;
+    Ok(())
   }
 }

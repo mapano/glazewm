@@ -65,6 +65,26 @@ mod tests {
     event_loop.run().expect("Failed to run event loop.");
 
     // Ensure the event loop is stopped.
-    assert!(handle.join().is_ok());
+    handle
+      .join()
+      .expect("Stop worker panicked.")
+      .expect("Failed to stop event loop.");
+  }
+
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn dropping_an_unrun_event_loop_keeps_the_next_loop_usable() {
+    let (abandoned, dispatcher) = EventLoop::new().unwrap();
+    dispatcher.stop_event_loop().unwrap();
+    drop(abandoned);
+
+    let (next, dispatcher) = EventLoop::new().unwrap();
+    let worker = std::thread::spawn(move || {
+      let copied_value = dispatcher.dispatch_sync(|| 42);
+      dispatcher.stop_event_loop().unwrap();
+      copied_value
+    });
+    next.run().unwrap();
+    assert_eq!(worker.join().unwrap().unwrap(), 42);
   }
 }

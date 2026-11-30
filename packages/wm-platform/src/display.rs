@@ -302,25 +302,37 @@ impl DisplayDevice {
 
 #[cfg(test)]
 mod tests {
-  use super::*;
+  use libtest_mimic_collect::{libtest_mimic::Trial, TestCollection};
+
   use crate::EventLoop;
 
-  #[test]
-  fn test_nearest_display() {
-    let (event_loop, dispatcher) = EventLoop::new().unwrap();
+  /// Requires a desktop session with a visible application window.
+  #[libtest_mimic_collect::ctor]
+  fn register_nearest_display_smoke_test() {
+    TestCollection::add_test(
+      Trial::test("display::nearest_display_on_live_desktop", || {
+        test_nearest_display().map_err(|error| error.to_string().into())
+      })
+      .with_ignored_flag(true),
+    );
+  }
+
+  fn test_nearest_display() -> crate::Result<()> {
+    let (event_loop, dispatcher) = EventLoop::new()?;
 
     let thread = std::thread::spawn(move || {
-      let display = platform_impl::nearest_display(
-        // Assumes that there is at least one window currently visible.
-        &dispatcher.visible_windows().unwrap()[0],
-        &dispatcher,
-      );
-      dispatcher.stop_event_loop().unwrap();
-      display
+      let display = dispatcher.visible_windows().and_then(|windows| {
+        let window =
+          windows.first().ok_or(crate::Error::WindowNotFound)?;
+        dispatcher.nearest_display(window)
+      });
+      dispatcher.stop_event_loop().and(display)
     });
 
-    event_loop.run().unwrap();
-    let display = thread.join().unwrap();
-    assert!(display.is_ok());
+    event_loop.run()?;
+    thread.join().map_err(|_| {
+      crate::Error::Thread("Display test worker panicked.".to_string())
+    })??;
+    Ok(())
   }
 }

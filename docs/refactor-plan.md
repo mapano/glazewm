@@ -1,0 +1,86 @@
+# Przegląd GlazeWM i plan refaktoryzacji
+
+30 listopada 2026 r.
+
+## Zakres i kierunek
+
+Przegląd objął kod z gałęzi `develop` wraz z późniejszymi zmianami układów i IPC. Sprawdziłem podział siedmiu pakietów Rust, przepływ od zdarzeń i poleceń do Win32, zapis układu, obsługę pulpitów, IPC, watcher, skrypty PowerShell oraz CI i pakowanie. Szczegółowy przegląd skoncentrowałem na ścieżkach, które mogą zgubić okno, geometrię lub fokus.
+
+Przebudowę warto prowadzić małymi zmianami, od testów regresji i granicy między modelem a systemem. Przed przeniesieniem logiki należy utrwalić zachowanie BSP i zwykłego tilingu, blokad układu, przypisań, Praca/Gry, starych plików YAML i zapisów układu oraz odpowiedzi IPC używanych przez zewnętrzne klienty.
+
+## Ustalenia
+
+| Priorytet | Ustalenie | Dowód lub status |
+| --- | --- | --- |
+| Wysoki | CI kompilowało kod bez wykonywania testów. Polecenie dla całego workspace kończyło się na pustej binarce testowej makr z błędem `STATUS_DLL_NOT_FOUND`. | Lokalny przebieg bazowy. Dodano osobny workflow i testy makr z perspektywy pakietu, który ich używa. |
+| Wysoki | Szeregowe testy Windows dziedziczyły komunikat kończący poprzednią pętlę. Uruchomiona potem pętla kończyła się przed wykonaniem części callbacków. | Błędy testów kolejności i zagnieżdżonego dispatchu. Żądanie zatrzymania jest teraz adresowane do okna danej pętli. Dodano regresję dwóch pętli na jednym wątku. |
+| Wysoki | Test monitora zakładał, że istnieje widoczne okno. Panika w wątku roboczym pozostawiała pętlę bez sygnału zakończenia. Osobny plik testowy platformy pomijał też moduły dostępne w bibliotece, m.in. test krzywej animacji. | Zawieszenie w lokalnym uruchomieniu. Wspólne wejście biblioteki i testów, a test monitora uruchamia się jawnie w sesji z pulpitem. |
+| Wysoki | `WindowManager::transaction` kopiuje drzewo i część stanu, waliduje wynik, publikuje zdarzenia, obsługuje historię i wykonuje synchronizację. Błąd operacji przed zatwierdzeniem wycofuje stan. Błąd po zatwierdzeniu może wrócić do klienta po publikacji zdarzeń. | Przepływ w [wm.rs](../packages/wm/src/wm.rs). Trzeba utrwalić wynik ponawiania poleceń przed zmianą architektury. |
+| Wysoki | [platform_sync.rs](../packages/wm/src/commands/general/platform_sync.rs) łączy wybór efektów, geometrię, widoczność, fokus, animacje i wywołania systemowe. Część zabezpieczeń Praca/Gry i natywnych odczytów jest omijana przez `cfg(test)`. | Kod i istniejące testy modelu. Brakuje wspólnego wykonawcy, który w testach potrafi zasymulować opóźnienie, błąd i zmianę pulpitu między odczytem a zapisem. |
+| Wysoki | Rdzeń testów macOS odwołuje się do fixture kompilowanego tylko dla Windows. Dodatkowo makiety macOS wypełniają zerami struktury przechowujące zarządzane wskaźniki. | [main.rs](../packages/wm/src/main.rs), [test_utils.rs platformy](../packages/wm-platform/src/test_utils.rs). Osobny zakres CI dla macOS do czasu wymiany fixture i sprawdzenia rdzenia na macOS. |
+| Wysoki | Przycięcie rozmiaru zakłada stałe minimum 1% na dziecko. Przy dużej liczbie rodzeństwa górna granica może spaść poniżej minimum. | [resize_tiling_container.rs](../packages/wm/src/commands/container/resize_tiling_container.rs). Benchmark tworzy BSP po przekroczeniu 100 okien. Granica płaskiego układu wymaga osobnej regresji i decyzji o zachowaniu. |
+| Średni | `replace_container` używa sekwencji odłącz–dołącz, która może po drodze spłaszczyć rodzica. Przeniesienie do własnego potomka wymaga kontroli przed odłączeniem. | [replace_container.rs](../packages/wm/src/commands/container/replace_container.rs) i [move_container_within_tree.rs](../packages/wm/src/commands/container/move_container_within_tree.rs). Dodano kontrolę i regresję dla przeniesienia do siebie lub potomka. |
+| Średni | [layout_memory.rs](../packages/wm/src/layout_memory.rs) łączy schemat pliku, dopasowanie żywych okien, przebudowę drzewa, historię oraz stan ponawiania operacji natywnych. | Podział odpowiedzialności pozwoli osobno testować dopasowanie i zgodność formatu pliku. |
+| Średni | CLI łączy argumenty spacjami, serwer i konfiguracja rozbijają tekst po białych znakach, a `shell-exec` ma osobny parser. Klient IPC mylił ramkę Ping z odpowiedzią JSON. | Kod CLI, `AppCommand` i serwera. Poprawiono wydzielanie cytowanej ścieżki programu oraz Ping/Pong. Szersza zgodność argumentów ze spacjami wymaga testów protokołu. |
+| Średni | Edytor przypisań interpretuje fragmenty YAML wyrażeniami regularnymi i zapisuje plik przez `WriteAllText`. Przyjmuje węższy format niż Rust. | [assign-focused-window.ps1](../resources/scripts/assign-focused-window.ps1), w tym odczyt listy inline przez parser JSON. Lokalny test istniejącego formatu zalicza się. |
+| Średni | Watcher ma test sekwencji, ale odzyskiwanie korzysta głównie z uchwytów i przypisań natywnych. Skrypty integracyjne są związane z konkretną instalacją i konfiguracją. | [wm-watcher](../packages/wm-watcher/src/main.rs) oraz [skrypt przyjęcia okna](../resources/scripts/verify-delayed-admission.ps1). Potrzebny zestaw dla świeżej sesji i celowych awarii. |
+
+## Zadania i etapy
+
+| Etap | Zadanie | Zakres i warunek ukończenia |
+| --- | --- | --- |
+| 0 · Baza | **T01 · Wykonywanie testów w CI** | Windows uruchamia cały workspace, macOS uruchamia pakiety bez zależności od fixture rdzenia. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. Workflow dodany, wynik runnerów pozostaje do sprawdzenia. |
+| 0 · Baza | **T02 · Fixture rzeczywistej sesji** | Skrypty przyjmują ścieżkę do zbudowanego CLI i korzystają z tymczasowego profilu WM oraz własnych okien. Scenariusz zamyka fixture i zachowuje raport także po niepowodzeniu. Oddzielnie uruchamia się opóźnione przyjęcie okna, Praca/Gry i odzyskanie po awarii. |
+| 0 · Baza | **T03 · Sprawdzalny rdzeń na macOS** | Zastąpić zerowane makiety bezpiecznymi wartościami modelu. Oddzielić fixture Win32 od testów platformowo niezależnych, poprawić warunkową kompilację przykładów i włączyć `-p wm` do CI po udanym przebiegu. Zostawić watcher w zakresie Windows. |
+| 1 · Model | **T04 · Jedno API modyfikacji drzewa** | Scentralizować sprawdzanie rodzica, aktualizację kolejności fokusu i proporcji w attach/detach/move/replace/flatten. Testy obejmują zamianę ostatniego dziecka splitu, duże płaskie grupy, blokadę układu, zagnieżdżone BSP i błędny ruch bez częściowej zmiany. |
+| 1 · Model | **T05 · Granica zatwierdzania i efektów** | Wyodrębnić transakcję modelu i wynik synchronizacji. Testy wstrzykują błąd przed zatwierdzeniem i po nim. Porównują drzewo, konfigurację, historię, zdarzenia i zachowanie ponowionego polecenia. Zdefiniować, co klient IPC otrzymuje przy poprawnym modelu i niedokończonej synchronizacji. |
+| 1 · Model | **T06 · Zapis układu i przywracanie** | Wydzielić schemat, dopasowanie tożsamości, plan przywrócenia i zapis pliku. Testy obejmują stare wersje, konflikt tożsamości, opóźnione okno, nieznany monitor i awarię zapisu przed podmianą. Stary zapis daje ten sam układ w testach przed i po refaktoryzacji. |
+| 2 · Platforma | **T07 · Wykonawca efektów natywnych** | Rozdzielić plan widoczności, geometrii i fokusu od wywołań Win32 i macOS. Zostawić jeden mechanizm generacji i ponowień na operację. Testy przechodzą przez tę samą logikę przy opóźnionym, starym i błędnym potwierdzeniu oraz zmianie pulpitu w trakcie operacji. |
+| 2 · Platforma | **T08 · Cykl życia okna, monitorów i Praca/Gry** | Wydzielić klasyfikację i maszynę stanów dla przyjęcia, ukrycia, zniszczenia i powrotu okna. Dodać przypadki usuniętego pulpitu Praca, ponownego użycia uchwytu, odpięcia monitora podczas gry, zmiany DPI oraz cofnięcia ręcznego przypisania gry. Oczekiwania zweryfikować także na rzeczywistych oknach. |
+| 2 · Platforma | **T09 · Sprzątanie po zakończeniu i animacje** | Przejrzeć własność callbacków i uchwytów przy zatrzymaniu dispatchera. Watcher weryfikuje tożsamość przed odzyskaniem okna. Testy obejmują awarię WM, lukę w subskrypcji, powrót Explorera, wyłączoną animację i błąd kompozytora. |
+| 3 · Kontrakty | **T10 · Konfiguracja i edytor przypisań** | Użyć wspólnej walidacji i atomowego zapisu. Utrwalić kolejność i pierwszeństwo reguł, zgodność z pominiętą sekcją gier, poprawny YAML inline i blokowy oraz zachowanie ostatniej poprawnej konfiguracji po błędzie zapisu lub reloadu. |
+| 3 · Kontrakty | **T11 · CLI, IPC i watcher** | Utrwalić format argumentów, odpowiedzi i zdarzeń dla obecnych klientów. Rozdzielić transport od interpretacji poleceń. Dodać testy cytowanych nazw, zakończenia subskrypcji, równoległych odpowiedzi, ponownej synchronizacji po luce i zgodności ze starszymi wiadomościami. |
+| 4 · Wydanie | **T12 · Pomiary i pakowanie** | Zmierzyć liczbę wywołań systemowych, opóźnienie P95 przełączenia i czas bezczynnej pętli z tą samą konfiguracją przed i po. Przejrzeć Clippy i formatowanie osobno od zmian zachowania. W czystej sesji sprawdzić kompilację release, start z paczki, aktualizację i odinstalowanie. |
+
+T02 i T03 można prowadzić równolegle. T04–T06 można wdrażać kolejno po T01. T07 powinno poprzedzić T08 i T09, żeby te scenariusze dało się zasymulować. Zgodność T10 i T11 należy potwierdzić przed T12.
+
+## Jak ocenić zachowanie
+
+| Scenariusz | Kryterium |
+| --- | --- |
+| Układ BSP i klasyczny | Po przeniesieniu, zmianie rozmiaru, przeciągnięciu i zamianie każde okno ma jednego rodzica. Fokus wskazuje istniejący element, a dodatnie proporcje sumują się do 1 w obrębie splitu. |
+| Restart, opóźnione okno, wymiana monitora | Przywrócenie używa jednoznacznej tożsamości. Niepewne dopasowanie pozostawia okno w bieżącym miejscu. Zmiana monitorów zachowuje dostęp do okien i uwzględnia nowe DPI. |
+| Fokus, widoczność, pauza | Opóźnione potwierdzenie nie przywraca starego fokusu ani układu. Jedna nieudana operacja nie anuluje pozostałych. Po wznowieniu model i widok systemu osiągają zgodny stan. |
+| Praca i Gry | Gra trafia na docelowy pulpit. Przydzielone okno robocze wraca we właściwe miejsce. Reload, focus event i sprzątanie po awarii nie ściągają okien pracy na pulpit gier. |
+| Konfiguracja, CLI i IPC | Poprawne starsze pliki i wiadomości działają. Błąd reloadu pozostawia ostatni poprawny stan. Po luce watcher pobiera snapshot i przyjmuje późniejsze zdarzenia. |
+| Wydanie | Wynik obejmuje lokalne testy modelu, CI dla obu systemów, osobny raport z sesji Windows oraz pomiary release z opisem sprzętu i konfiguracji. |
+
+## Wynik weryfikacji
+
+| Sprawdzenie | Wynik lokalny |
+| --- | --- |
+| Windows x64, cały workspace | **171 zaliczonych, 0 nieudanych**. Domyślnie pominięto 2 benchmarki release, test wymagający widocznego okna i 16 przykładów oznaczonych `ignore`. |
+| Windows ARM64 | `cargo check --workspace --all-targets --target aarch64-pc-windows-msvc` zakończył się poprawnie. Testy uruchomiono na Windows x64. |
+| Benchmarki modelu, release | **2 zaliczone**. Przełączenie workspace'u z historią 50 wpisów miało P95 około 0,09 ms dla 10 okien, 0,62 ms dla 100 i 8,19 ms dla 250. Pomiar korzysta ze sztucznych okien. |
+| Skrypty i fixture | Test zapisu przypisań przeszedł na tymczasowym YAML w PowerShell 7 i Windows PowerShell. Parser PowerShell przyjął 10 skryptów. Oba programy C# do scenariuszy natywnych skompilowały się. |
+| Clippy i format | Clippy dla wszystkich pakietów i targetów skończył się z ostrzeżeniami. Zmodyfikowane pliki Rust przechodzą `rustfmt --check`. Globalny check formatu nadal zgłasza różnice w 26 plikach. |
+| Pulpit i CI | Jawna próba testu monitora zakończyła się komunikatem `Window not found`. Sesja uruchomieniowa nie zwróciła widocznych okien. Przełączanie rzeczywistych pulpitów, sprzątanie po awarii, animacje GPU, instalator i macOS wymagają własnego przebiegu. YAML nowego workflow został lokalnie sparsowany. |
+
+## Uruchamianie
+
+Na Windows:
+
+```powershell
+cargo test --workspace --locked --no-fail-fast
+./resources/scripts/test-game-assignment.ps1
+cargo test -p wm --release --locked release_benchmark -- --ignored --test-threads=1 --nocapture
+cargo test -p wm-platform --locked nearest_display_on_live_desktop -- --ignored
+```
+
+Ostatnia komenda wymaga sesji z widocznym oknem aplikacji. Skrypty [verify-game-desktop.ps1](../resources/scripts/verify-game-desktop.ps1) i [verify-delayed-admission.ps1](../resources/scripts/verify-delayed-admission.ps1) sterują prawdziwym pulpitem i używają aktywnej konfiguracji. Ich miejsce jest w osobnej sesji testowej po przygotowaniu T02.
+
+Na macOS obecny zakres automatyzacji:
+
+```sh
+cargo test --locked --no-fail-fast -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
+```

@@ -1,4 +1,4 @@
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use wm_common::{VecDequeExt, WmEvent};
 
 use super::{
@@ -26,6 +26,13 @@ pub fn move_container_within_tree(
   target_index: usize,
   state: &WmState,
 ) -> anyhow::Result<()> {
+  ensure!(
+    !target_parent
+      .self_and_ancestors()
+      .any(|ancestor| ancestor == *container_to_move),
+    "Cannot move a container into itself or its descendant."
+  );
+
   // Create iterator of parent, grandparent, and great-grandparent.
   let ancestors = container_to_move.ancestors().collect::<Vec<_>>();
 
@@ -201,4 +208,45 @@ pub fn lowest_common_ancestor(
   }
 
   None
+}
+
+#[cfg(test)]
+mod tests {
+  use tokio::sync::mpsc;
+  use wm_platform::Dispatcher;
+
+  use super::move_container_within_tree;
+  use crate::{
+    layout,
+    models::{Container, SplitContainer, TilingWindow, Workspace},
+    traits::CommonGetters,
+    wm_state::WmState,
+  };
+
+  #[test]
+  fn invalid_move_keeps_the_original_tree() -> anyhow::Result<()> {
+    let leaf = TilingWindow::mock().call();
+    let split = SplitContainer::mock()
+      .tiling_containers(vec![leaf.clone().into()])
+      .call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![split.clone().into()])
+      .call();
+    let (events, _) = mpsc::unbounded_channel();
+    let (exit, _) = mpsc::unbounded_channel();
+    let state = WmState::new(Dispatcher::mock(), events, exit);
+    let workspace: Container = workspace.into();
+    let split: Container = split.into();
+    let leaf: Container = leaf.into();
+
+    for destination in [&split, &leaf] {
+      assert!(move_container_within_tree(&split, destination, 0, &state)
+        .is_err());
+      assert_eq!(workspace.children().front(), Some(&split));
+      assert_eq!(split.parent().as_ref(), Some(&workspace));
+      assert_eq!(split.children().front(), Some(&leaf));
+      layout::validate(&workspace)?;
+    }
+    Ok(())
+  }
 }

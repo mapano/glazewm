@@ -12,13 +12,12 @@ use windows::{
   core::w,
   Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
       CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-      GetMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
-      RegisterWindowMessageW, SendMessageW, TranslateMessage, CS_HREDRAW,
-      CS_VREDRAW, CW_USEDEFAULT, MSG, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW,
-      WNDPROC, WS_OVERLAPPEDWINDOW,
+      GetMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+      SendMessageW, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+      CW_USEDEFAULT, MSG, WINDOW_EX_STYLE, WNDCLASSW, WNDPROC,
+      WS_OVERLAPPEDWINDOW,
     },
   },
 };
@@ -36,6 +35,9 @@ thread_local! {
   /// [`EventLoop::window_proc`].
   static WM_DISPATCH_CALLBACK: u32 = unsafe { RegisterWindowMessageW(w!("GlazeWM:Dispatch")) };
 
+  /// Stops only the loop that owns the recipient message window.
+  static WM_STOP_LOOP: u32 = unsafe { RegisterWindowMessageW(w!("GlazeWM:StopLoop")) };
+
   /// Registered callbacks that pre-process messages in the event loop's
   /// window procedure.
   ///
@@ -49,7 +51,6 @@ thread_local! {
 pub(crate) struct EventLoopSource {
   pub(crate) message_window_handle: isize,
   pub(crate) thread_id: ThreadId,
-  os_thread_id: u32,
   next_callback_id: Arc<AtomicUsize>,
 }
 
@@ -117,8 +118,15 @@ impl EventLoopSource {
   }
 
   pub(crate) fn send_stop(&self) -> crate::Result<()> {
+    // SAFETY: The window belongs to this source. The message has no
+    // pointer payload.
     unsafe {
-      PostThreadMessageW(self.os_thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
+      PostMessageW(
+        HWND(self.message_window_handle),
+        WM_STOP_LOOP.with(|id| *id),
+        WPARAM(0),
+        LPARAM(0),
+      )
     }
     .map_err(|_| {
       crate::Error::WindowMessage(
@@ -158,6 +166,7 @@ impl EventLoopSource {
 /// Platform-specific implementation of [`EventLoop`].
 pub(crate) struct EventLoop {
   source: EventLoopSource,
+  stopped: Arc<AtomicBool>,
 }
 
 impl EventLoop {
@@ -170,14 +179,14 @@ impl EventLoop {
     let source = EventLoopSource {
       message_window_handle: window_handle,
       thread_id: thread::current().id(),
-      os_thread_id: unsafe { GetCurrentThreadId() },
       next_callback_id: Arc::new(AtomicUsize::new(0)),
     };
 
     let stopped = Arc::new(AtomicBool::new(false));
-    let dispatcher = Dispatcher::new(Some(source.clone()), stopped);
+    let dispatcher =
+      Dispatcher::new(Some(source.clone()), stopped.clone());
 
-    Ok((Self { source }, dispatcher))
+    Ok((Self { source, stopped }, dispatcher))
   }
 
   /// Implements [`EventLoop::run`].
@@ -185,7 +194,7 @@ impl EventLoop {
     tracing::info!("Starting event loop.");
     let mut msg = MSG::default();
 
-    // Start the message loop. Blocks until `WM_QUIT` is received.
+    // Stop on WM_QUIT or on this loop's window-specific stop request.
     loop {
       // SAFETY: msg is writable and remains alive through dispatch.
       let status = unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0;
@@ -195,27 +204,20 @@ impl EventLoop {
         return Err(crate::Error::Platform(format!(
           "GetMessageW failed: {error}"
         )));
-      } else if status != 0 {
-        unsafe {
-          TranslateMessage(&raw const msg);
-          DispatchMessageW(&raw const msg);
-        }
-      } else {
+      }
+      if status == 0
+        || (msg.hwnd.0 == self.source.message_window_handle
+          && msg.message == WM_STOP_LOOP.with(|id| *id))
+      {
         break;
+      }
+      unsafe {
+        TranslateMessage(&raw const msg);
+        DispatchMessageW(&raw const msg);
       }
     }
 
     tracing::info!("Event loop thread exiting.");
-    unsafe { DestroyWindow(HWND(self.source.message_window_handle)) }?;
-
-    Ok(())
-  }
-
-  /// Shuts down the event loop gracefully.
-  pub(crate) fn shutdown(&mut self) -> crate::Result<()> {
-    tracing::info!("Shutting down event loop.");
-    self.source.send_stop()?;
-
     Ok(())
   }
 
@@ -298,8 +300,13 @@ impl EventLoop {
 
 impl Drop for EventLoop {
   fn drop(&mut self) {
-    if let Err(err) = self.shutdown() {
-      tracing::warn!("Failed to shut down event loop: {err}");
+    self.stopped.store(true, Ordering::SeqCst);
+    // SAFETY: The loop is owned by the same thread that created its
+    // window.
+    if let Err(err) =
+      unsafe { DestroyWindow(HWND(self.source.message_window_handle)) }
+    {
+      tracing::warn!("Failed to destroy event loop window: {err}");
     }
   }
 }

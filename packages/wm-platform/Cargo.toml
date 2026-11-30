@@ -5,12 +5,7 @@ edition = "2021"
 
 [lib]
 path = "src/lib.rs"
-test = false
-
-[[test]]
-name = "test"
 harness = false
-path = "src/test.rs"
 
 [dependencies]
 home = { workspace = true }

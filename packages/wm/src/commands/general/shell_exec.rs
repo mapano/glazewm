@@ -108,25 +108,26 @@ fn parse_command(
     }
   };
 
-  let command_parts =
-    expanded_command.split_whitespace().collect::<Vec<_>>();
+  split_command(&expanded_command)
+}
+
+/// Splits an expanded command into the program and its arguments.
+fn split_command(command: &str) -> anyhow::Result<(String, String)> {
+  let command = command.trim_start();
 
   // If the command starts with double quotes, then the program name/path
   // is wrapped in double quotes (e.g. `"C:\path\to\app.exe" --flag`).
-  if expanded_command.starts_with('"') {
-    // Find the closing double quote.
-    let (closing_index, _) =
-      expanded_command.match_indices('"').nth(2).ok_or_else(|| {
-        anyhow::anyhow!(
-          "Shell exec failed for '{command}': command doesn't have an ending `\"`."
-        )
-      })?;
-
-    return Ok((
-      expanded_command[1..closing_index].to_string(),
-      expanded_command[closing_index + 1..].trim().to_string(),
-    ));
+  if let Some(quoted) = command.strip_prefix('"') {
+    let (program, args) = quoted.split_once('"').ok_or_else(|| {
+      anyhow::anyhow!(
+        "Shell exec failed for '{command}': missing closing quote."
+      )
+    })?;
+    anyhow::ensure!(!program.is_empty(), "Shell exec program is empty.");
+    return Ok((program.to_string(), args.trim().to_string()));
   }
+
+  let command_parts = command.split_whitespace().collect::<Vec<_>>();
 
   // The first part is the program name if it doesn't contain a slash or
   // backslash.
@@ -154,4 +155,33 @@ fn parse_command(
   anyhow::bail!(
     "Shell exec failed for '{command}': program path is not valid."
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::split_command;
+
+  #[test]
+  fn quoted_program_preserves_quoted_arguments() -> anyhow::Result<()> {
+    for (command, expected_args) in [
+      (r#""C:\Program Files\Example\app.exe""#, ""),
+      (
+        r#""C:\Program Files\Example\app.exe" --label "two words""#,
+        r#"--label "two words""#,
+      ),
+    ] {
+      let (program, args) = split_command(command)?;
+      assert_eq!(program, r"C:\Program Files\Example\app.exe");
+      assert_eq!(args, expected_args);
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn incomplete_or_empty_quoted_program_is_rejected() {
+    for command in [r#""C:\Program Files\Example\app.exe"#, r#""" --flag"#]
+    {
+      assert!(split_command(command).is_err());
+    }
+  }
 }

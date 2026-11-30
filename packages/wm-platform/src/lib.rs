@@ -2,6 +2,20 @@
 #![allow(clippy::missing_errors_doc)]
 #![feature(iterator_try_collect)]
 
+#[cfg(test)]
+#[macro_use]
+extern crate libtest_mimic_collect;
+
+/// Runs platform tests serially on the main thread for macOS UI APIs.
+#[cfg(test)]
+fn main() {
+  use libtest_mimic_collect::{libtest_mimic, TestCollection};
+
+  let mut args = libtest_mimic::Arguments::from_args();
+  args.test_threads = Some(1);
+  libtest_mimic::run(&args, TestCollection::collect_tests()).exit();
+}
+
 /// Atomically replaces a persisted file without deleting the destination
 /// first.
 #[cfg(target_os = "windows")]
@@ -68,8 +82,6 @@ pub mod test_utils;
 pub use dispatcher::*;
 #[cfg(target_os = "windows")]
 mod native_desktop;
-#[cfg(target_os = "windows")]
-pub use native_desktop::*;
 pub use display::*;
 pub use display_listener::*;
 pub use error::*;
@@ -77,6 +89,8 @@ pub use event_loop::*;
 pub use keybinding_listener::*;
 pub use models::*;
 pub use mouse_listener::*;
+#[cfg(target_os = "windows")]
+pub use native_desktop::*;
 pub use native_window::*;
 pub use platform_event::*;
 pub use single_instance::*;

@@ -1,0 +1,34 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            scope: --workspace
+          # The current WM integration fixtures require Win32 handles.
+          - platform: macos-latest
+            scope: -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
+        with:
+          toolchain: nightly
+      - uses: swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3
+
+      - name: Run Rust tests
+        run: cargo test --locked --no-fail-fast ${{ matrix.scope }}
+
+      - name: Test game assignment configuration
+        if: ${{ always() && matrix.platform == 'windows-latest' }}
+        shell: pwsh
+        run: ./resources/scripts/test-game-assignment.ps1

@@ -5,6 +5,9 @@ edition = "2024"
 
 [lib]
 proc-macro = true
+# Exercise the generated code from a consumer crate, without loading
+# rustc's dynamic libraries into an empty unit-test executable.
+test = false
 
 [dependencies]
 syn = "2.0.103"

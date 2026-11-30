@@ -108,3 +108,55 @@ pub struct EventSubscriptionMessage {
   pub subscription_id: Uuid,
   pub success: bool,
 }
+
+#[cfg(test)]
+mod tests {
+  use serde_json::{from_value, json, to_value};
+
+  use super::*;
+
+  #[test]
+  fn windows_snapshot_accepts_older_message_and_serializes_watermark(
+  ) -> anyhow::Result<()> {
+    let legacy = json!({
+      "messageType": "client_response",
+      "clientMessage": "query windows",
+      "success": true,
+      "error": null,
+      "data": { "windows": [] }
+    });
+    let message: ServerMessage = from_value(legacy)?;
+    let ServerMessage::ClientResponse(mut response) = message else {
+      anyhow::bail!("Expected a client response.");
+    };
+    let Some(ClientResponseData::Windows(snapshot)) = &mut response.data
+    else {
+      anyhow::bail!("Expected a typed window snapshot.");
+    };
+    assert!(snapshot.windows.is_empty());
+    assert_eq!(snapshot.event_sequence, 0);
+    snapshot.event_sequence = 42;
+
+    let encoded = to_value(ServerMessage::ClientResponse(response))?;
+    assert_eq!(encoded["messageType"], "client_response");
+    assert_eq!(encoded["data"]["eventSequence"], 42);
+    Ok(())
+  }
+
+  #[test]
+  fn subscription_accepts_older_message_without_a_sequence(
+  ) -> anyhow::Result<()> {
+    let message: ServerMessage = from_value(json!({
+      "messageType": "event_subscription",
+      "subscriptionId": "00000000-0000-0000-0000-000000000042",
+      "success": true,
+      "data": { "eventType": "application_exiting" }
+    }))?;
+    let ServerMessage::EventSubscription(event) = message else {
+      anyhow::bail!("Expected a subscription message.");
+    };
+    assert_eq!(event.sequence, 0);
+    assert!(matches!(event.data, Some(WmEvent::ApplicationExiting)));
+    Ok(())
+  }
+}
