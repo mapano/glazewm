@@ -581,7 +581,6 @@ mod connection_tests {
     tokio::time::timeout(std::time::Duration::from_secs(1), forwarding).await.unwrap().unwrap();
   }
 
-  #[cfg(target_os = "windows")]
   #[tokio::test]
   async fn window_snapshot_watermark_includes_queued_committed_events() {
     let (mut state, mut config, _, _, _, _) = crate::layout_integration_tests::fixture();

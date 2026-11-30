@@ -275,8 +275,9 @@ fn reconcile_visibility(
   }
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod visibility_tests {
+  #[cfg(target_os = "windows")]
   #[test]
   fn resize_borders_do_not_trigger_redundant_geometry_setters() {
     let (mut state, config, _, _, tiling, _) =

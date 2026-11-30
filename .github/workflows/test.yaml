@@ -13,9 +13,9 @@ jobs:
           - platform: windows-latest
             scope: --workspace
           # The Intel runner avoids the arm64 queue that cancelled the first run.
-          # The current WM integration fixtures require Win32 handles.
+          # The watcher only builds on Windows.
           - platform: macos-15-intel
-            scope: -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
+            scope: -p wm -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
 
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 20

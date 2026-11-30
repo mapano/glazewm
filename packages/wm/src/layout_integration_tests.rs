@@ -131,15 +131,15 @@ fn reconciliation_rolls_back_a_failed_candidate_without_losing_another_recovery(
 }
 
 #[test]
-fn reconciliation_never_admits_windows_while_paused_or_on_games() {
+fn reconciliation_never_admits_windows_while_paused() {
   let (state, mut config, _, _, _, _) = fixture();
   let mut wm = manager(state);
   let candidates = vec![NativeWindow::mock_with_id(919766)];
   wm.state.is_paused = true;
-  wm.reconcile_unmanaged_windows(candidates.clone(), &mut config, |_, _, _| panic!("Paused admission")).unwrap();
-  wm.state.is_paused = false;
-  wm.state.game_desktop.suspended = true;
-  wm.reconcile_unmanaged_windows(candidates, &mut config, |_, _, _| panic!("Games admission")).unwrap();
+  wm.reconcile_unmanaged_windows(candidates, &mut config, |_, _, _| {
+    panic!("Paused admission")
+  })
+  .unwrap();
   assert_eq!(wm.state.windows().len(), 2);
 }
 

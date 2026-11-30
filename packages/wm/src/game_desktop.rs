@@ -966,6 +966,21 @@ mod tests {
   }
 
   #[test]
+  fn reconciliation_never_admits_windows_on_games() {
+    let (state, mut config, _, _, _, _) =
+      crate::layout_integration_tests::fixture();
+    let mut wm = crate::layout_integration_tests::manager(state);
+    wm.state.game_desktop.suspended = true;
+    wm.reconcile_unmanaged_windows(
+      vec![NativeWindow::mock_with_id(919_766)],
+      &mut config,
+      |_, _, _| panic!("Admission on the games desktop"),
+    )
+    .unwrap();
+    assert_eq!(wm.state.windows().len(), 2);
+  }
+
+  #[test]
   fn suspended_desktop_prevents_native_sync_and_glaze_commands() {
     let (mut state, mut config, _, _, _, _) =
       crate::layout_integration_tests::fixture();

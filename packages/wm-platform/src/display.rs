@@ -44,6 +44,10 @@ pub trait DisplayExtMacOs {
 
   /// Gets the `NSScreen` instance for this display.
   ///
+  /// # Panics
+  ///
+  /// Panics for a display mock that has no native screen.
+  ///
   /// # Platform-specific
   ///
   /// This method is only available on macOS.

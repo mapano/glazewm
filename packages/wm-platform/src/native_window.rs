@@ -59,6 +59,10 @@ pub enum WindowZOrder {
 pub trait NativeWindowExtMacOs {
   /// Gets the `AXUIElement` instance for this window.
   ///
+  /// # Panics
+  ///
+  /// Panics for a window mock that has no native accessibility object.
+  ///
   /// # Platform-specific
   ///
   /// This method is only available on macOS.
@@ -103,36 +107,36 @@ pub trait NativeWindowExtMacOs {
 #[cfg(target_os = "macos")]
 impl NativeWindowExtMacOs for NativeWindow {
   fn ax_ui_element(&self) -> &ThreadBound<CFRetained<AXUIElement>> {
-    &self.inner.element
+    self.inner.element().expect("Window has no native AXUIElement.")
   }
 
   fn bundle_id(&self) -> Option<String> {
-    self.inner.application.bundle_id()
+    self.inner.application().ok()?.bundle_id()
   }
 
   fn role(&self) -> crate::Result<String> {
-    self.inner.element.with(|el| {
+    self.inner.element()?.with(|el| {
       el.get_attribute::<CFString>("AXRole")
         .map(|cf_string| cf_string.to_string())
     })?
   }
 
   fn subrole(&self) -> crate::Result<String> {
-    self.inner.element.with(|el| {
+    self.inner.element()?.with(|el| {
       el.get_attribute::<CFString>("AXSubrole")
         .map(|cf_string| cf_string.to_string())
     })?
   }
 
   fn is_modal(&self) -> crate::Result<bool> {
-    self.inner.element.with(|el| {
+    self.inner.element()?.with(|el| {
       el.get_attribute::<CFBoolean>("AXModal")
         .map(|cf_bool| cf_bool.value())
     })?
   }
 
   fn is_main(&self) -> crate::Result<bool> {
-    self.inner.element.with(|el| {
+    self.inner.element()?.with(|el| {
       el.get_attribute::<CFBoolean>("AXMain")
         .map(|cf_bool| cf_bool.value())
     })?

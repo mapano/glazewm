@@ -20,9 +20,14 @@ use crate::{
 /// Platform-specific implementation of [`NativeWindow`].
 #[derive(Clone, Debug)]
 pub(crate) struct NativeWindow {
-  pub(crate) id: WindowId,
-  pub(crate) element: Arc<ThreadBound<CFRetained<AXUIElement>>>,
-  pub(crate) application: Application,
+  id: WindowId,
+  native: Option<NativeWindowData>,
+}
+
+#[derive(Clone, Debug)]
+struct NativeWindowData {
+  element: Arc<ThreadBound<CFRetained<AXUIElement>>>,
+  application: Application,
 }
 
 impl NativeWindow {
@@ -34,10 +39,38 @@ impl NativeWindow {
     application: Application,
   ) -> Self {
     Self {
-      element: Arc::new(element),
       id,
-      application,
+      native: Some(NativeWindowData {
+        element: Arc::new(element),
+        application,
+      }),
     }
+  }
+
+  /// Creates an identifier without an accessibility object or application.
+  #[cfg(feature = "test_utils")]
+  pub(crate) fn mock(id: WindowId) -> Self {
+    Self { id, native: None }
+  }
+
+  /// Gets the accessibility element of a window backed by the platform.
+  pub(crate) fn element(
+    &self,
+  ) -> crate::Result<&ThreadBound<CFRetained<AXUIElement>>> {
+    self
+      .native
+      .as_ref()
+      .map(|native| native.element.as_ref())
+      .ok_or(crate::Error::WindowNotFound)
+  }
+
+  /// Gets the application that owns the native window.
+  pub(crate) fn application(&self) -> crate::Result<&Application> {
+    self
+      .native
+      .as_ref()
+      .map(|native| &native.application)
+      .ok_or(crate::Error::WindowNotFound)
   }
 
   /// Implements [`NativeWindow::id`].
@@ -47,7 +80,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::title`].
   pub(crate) fn title(&self) -> crate::Result<String> {
-    self.element.with(|el| {
+    self.element()?.with(|el| {
       el.get_attribute::<CFString>("AXTitle")
         .map(|cf_string| cf_string.to_string())
     })?
@@ -56,7 +89,7 @@ impl NativeWindow {
   /// Implements [`NativeWindow::process_name`].
   pub(crate) fn process_name(&self) -> crate::Result<String> {
     self
-      .application
+      .application()?
       .process_name()
       .ok_or(crate::Error::Platform(
         "Failed to get application process name.".to_string(),
@@ -80,7 +113,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::position`].
   pub(crate) fn position(&self) -> crate::Result<(f64, f64)> {
-    self.element.with(move |el| {
+    self.element()?.with(move |el| {
       el.get_attribute::<AXValue>("AXPosition")
         .and_then(|ax_value| ax_value.value_strict::<CGPoint>())
         .map(|point| (point.x, point.y))
@@ -89,7 +122,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::size`].
   pub(crate) fn size(&self) -> crate::Result<(f64, f64)> {
-    self.element.with(move |el| {
+    self.element()?.with(move |el| {
       el.get_attribute::<AXValue>("AXSize")
         .and_then(|ax_value| ax_value.value_strict::<CGSize>())
         .map(|size| (size.width, size.height))
@@ -98,9 +131,11 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::is_valid`].
   pub(crate) fn is_valid(&self) -> bool {
+    let Ok(element) = self.element() else {
+      return false;
+    };
     // Query `AXRole`, which is present on all valid `AXUIElement`s.
-    self
-      .element
+    element
       .with(|el| match el.get_attribute::<CFString>("AXRole") {
         Err(crate::Error::Accessibility(_, code))
           if code == AXError::InvalidUIElement.0 =>
@@ -131,14 +166,13 @@ impl NativeWindow {
   }
 
   /// Implements [`NativeWindow::is_visible`].
-  #[allow(clippy::unnecessary_wraps)]
   pub(crate) fn is_visible(&self) -> crate::Result<bool> {
-    Ok(!self.application.is_hidden())
+    Ok(!self.application()?.is_hidden())
   }
 
   /// Implements [`NativeWindow::is_minimized`].
   pub(crate) fn is_minimized(&self) -> crate::Result<bool> {
-    self.element.with(|el| {
+    self.element()?.with(|el| {
       el.get_attribute::<CFBoolean>("AXMinimized")
         .map(|cf_bool| cf_bool.value())
     })?
@@ -146,7 +180,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::is_maximized`].
   pub(crate) fn is_maximized(&self) -> crate::Result<bool> {
-    self.element.with(|el| {
+    self.element()?.with(|el| {
       el.get_attribute::<CFBoolean>("AXFullScreen")
         .map(|cf_bool| cf_bool.value())
     })?
@@ -160,10 +194,10 @@ impl NativeWindow {
   }
 
   /// Implements [`NativeWindow::is_desktop_window`].
-  #[allow(clippy::unnecessary_wraps)]
   pub(crate) fn is_desktop_window(&self) -> crate::Result<bool> {
     Ok(
-      self.application.bundle_id() == Some("com.apple.finder".to_string()),
+      self.application()?.bundle_id().as_deref()
+        == Some("com.apple.finder"),
     )
   }
 
@@ -211,7 +245,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::minimize`].
   pub(crate) fn minimize(&self) -> crate::Result<()> {
-    self.element.with(move |el| -> crate::Result<()> {
+    self.element()?.with(move |el| -> crate::Result<()> {
       let ax_bool = CFBoolean::new(true);
       el.set_attribute::<CFBoolean>("AXMinimized", &ax_bool.into())
     })?
@@ -219,7 +253,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::maximize`].
   pub(crate) fn maximize(&self) -> crate::Result<()> {
-    self.element.with(move |el| -> crate::Result<()> {
+    self.element()?.with(move |el| -> crate::Result<()> {
       let ax_bool = CFBoolean::new(true);
       el.set_attribute::<CFBoolean>("AXFullScreen", &ax_bool.into())
     })?
@@ -227,7 +261,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::focus`].
   pub(crate) fn focus(&self) -> crate::Result<()> {
-    let psn = self.application.psn()?;
+    let psn = self.application()?.psn()?;
     self.set_front_process(&psn)?;
     self.set_key_window(&psn)?;
     self.raise()
@@ -235,7 +269,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::close`].
   pub(crate) fn close(&self) -> crate::Result<()> {
-    self.element.with(|el| -> crate::Result<()> {
+    self.element()?.with(|el| -> crate::Result<()> {
       let close_button =
         el.get_attribute::<AXUIElement>("AXCloseButton")?;
 
@@ -272,7 +306,8 @@ impl NativeWindow {
     F: FnOnce(&CFRetained<AXUIElement>) -> crate::Result<R> + Send,
     R: Send,
   {
-    self.application.ax_element.with(|app_el| {
+    let element = self.element()?;
+    self.application()?.ax_element.with(|app_el| {
       // Get whether enhanced UI is currently enabled.
       let was_enabled = app_el
         .get_attribute::<CFBoolean>("AXEnhancedUserInterface")
@@ -288,7 +323,7 @@ impl NativeWindow {
       }
 
       // Execute the callback with the window element.
-      let result = self.element.with(callback);
+      let result = element.with(callback);
 
       // Restore enhanced UI if it was originally enabled.
       if was_enabled {
@@ -304,7 +339,7 @@ impl NativeWindow {
   }
 
   fn raise(&self) -> crate::Result<()> {
-    self.element.with(move |el| -> crate::Result<()> {
+    self.element()?.with(move |el| -> crate::Result<()> {
       // This has a couple of caveats:
       // - Some windows do not get raised without first calling
       //   `_SLPSSetFrontProcessWithOptions`.

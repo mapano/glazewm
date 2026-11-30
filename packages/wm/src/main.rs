@@ -52,7 +52,7 @@ mod wm;
 mod wm_state;
 mod worker_lifecycle;
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod layout_integration_tests;
 #[cfg(test)]
 mod test_utils;
