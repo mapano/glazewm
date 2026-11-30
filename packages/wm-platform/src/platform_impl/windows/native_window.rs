@@ -43,6 +43,8 @@ use windows::{
 };
 
 use super::com::{IApplicationView, COM_INIT};
+#[cfg(not(test))]
+use crate::NativeWindowWindowsExt;
 use crate::{
   Color, CornerStyle, Delta, Dispatcher, LengthValue, OpacityValue, Point,
   Rect, RectDelta, WindowId, WindowZOrder,
@@ -59,6 +61,39 @@ pub(crate) struct NativeWindow {
 }
 
 impl NativeWindow {
+  /// Identifies a process incarnation; PID reuse alone is not sufficient.
+  pub(crate) fn process_identity(&self) -> crate::Result<String> {
+    use windows::Win32::{
+      Foundation::FILETIME, System::Threading::GetProcessTimes,
+    };
+    let mut pid = 0;
+    // SAFETY: Writable PID and FILETIME buffers outlive their native
+    // calls.
+    unsafe {
+      GetWindowThreadProcessId(self.hwnd(), Some(&raw mut pid));
+      let process =
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+      let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+      );
+      let result = GetProcessTimes(
+        process,
+        &raw mut created,
+        &raw mut exited,
+        &raw mut kernel,
+        &raw mut user,
+      );
+      let _ = CloseHandle(process);
+      result?;
+      Ok(format!(
+        "{pid}:{}:{}",
+        created.dwHighDateTime, created.dwLowDateTime
+      ))
+    }
+  }
   /// Creates an instance of `NativeWindow`.
   #[must_use]
   pub(crate) fn new(handle: isize) -> Self {
@@ -144,8 +179,18 @@ impl NativeWindow {
         rect.bottom,
       ))
     } else {
-      warn!("Failed to get window's frame position. Falling back to border position.");
-      self.frame_with_shadows()
+      match self.frame_with_shadows() {
+        Ok(frame) => {
+          tracing::debug!(hwnd = ?self.hwnd(), error = ?dwm_res,
+            "DWM frame unavailable; using border position");
+          Ok(frame)
+        }
+        Err(error) => {
+          warn!(hwnd = ?self.hwnd(), dwm_error = ?dwm_res, %error,
+            "Both window frame reads failed");
+          Err(error)
+        }
+      }
     }
   }
 
@@ -296,12 +341,16 @@ impl NativeWindow {
     // Bypass restriction for setting the foreground window by sending an
     // input to our own process first.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    unsafe {
-      SendInput(&input, std::mem::size_of::<INPUT>() as i32)
-    };
+    let sent =
+      unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
 
     // Set as the foreground window.
-    unsafe { SetForegroundWindow(self.hwnd()) }.ok()?;
+    if !unsafe { SetForegroundWindow(self.hwnd()) }.as_bool() {
+      return Err(crate::Error::Platform(format!(
+        "Foreground activation rejected for HWND {}; SendInput inserted {sent}/1 events",
+        self.handle
+      )));
+    }
 
     Ok(())
   }
@@ -364,7 +413,14 @@ impl NativeWindow {
 
   /// Implements [`NativeWindowWindowsExt::has_owner_window`].
   pub(crate) fn has_owner_window(&self) -> bool {
-    unsafe { GetWindow(self.hwnd(), GW_OWNER) }.0 != 0
+    self.owner_window().is_some()
+  }
+
+  /// Implements [`NativeWindowWindowsExt::owner_window`].
+  pub(crate) fn owner_window(&self) -> Option<Self> {
+    let owner = unsafe { GetWindow(self.hwnd(), GW_OWNER) };
+
+    (owner.0 != 0).then(|| Self::new(owner.0))
   }
 
   /// Implements [`NativeWindowWindowsExt::has_window_style`].
@@ -464,6 +520,19 @@ impl NativeWindow {
 
   /// Implements [`NativeWindowWindowsExt::set_cloaked`].
   pub(crate) fn set_cloaked(&self, cloaked: bool) -> crate::Result<()> {
+    #[cfg(not(test))]
+    if cloaked {
+      let window = crate::NativeWindow::from_handle(self.handle);
+      let owner = crate::window_native_desktop(&window)?;
+      crate::remember_window_desktop(&window, owner)?;
+    }
+    // Already-uncloaked windows need no application view. Preserve errors
+    // and COM retry when the read fails or a cloak still needs clearing.
+    apply_cloak(cloaked, || self.is_cloaked(), || self.set_cloaked_via_com(cloaked))
+  }
+
+  /// Changes application cloak through the retried Windows shell interface.
+  fn set_cloaked_via_com(&self, cloaked: bool) -> crate::Result<()> {
     COM_INIT.with(|com_init| -> crate::Result<()> {
       com_init.borrow_mut().with_retry(|com| {
         let view_collection = com.application_view_collection()?;
@@ -513,6 +582,12 @@ impl NativeWindow {
     &self,
     visible: bool,
   ) -> crate::Result<()> {
+    #[cfg(not(test))]
+    if !visible {
+      let window = crate::NativeWindow::from_handle(self.handle);
+      let owner = crate::window_native_desktop(&window)?;
+      crate::remember_window_desktop(&window, owner)?;
+    }
     COM_INIT.with(|com_init| -> crate::Result<()> {
       com_init.borrow_mut().with_retry(|com| {
         let taskbar_list = com.taskbar_list()?;
@@ -787,11 +862,17 @@ pub(crate) fn visible_windows(
         let was_cloaked_by_app = window
           .cloak_reason()
           // DWM_CLOAKED_APP means the app explicitly cloaked the window.
-          // GlazeWM uses ApplicationView::SetCloak, so include these
-          // windows during startup/reload recovery.
+          // Include app-cloaked windows for legacy recovery as well.
           .is_ok_and(|reason| reason == 1);
 
-        is_visible || was_cloaked_by_app
+        #[cfg(not(test))]
+        let remembered = crate::native_desktop::remembered_window_desktop(
+          &crate::NativeWindow::from_handle(window.handle),
+        ).is_some();
+        #[cfg(test)]
+        let remembered = false;
+
+        is_visible || was_cloaked_by_app || remembered
       })
       .map(Into::into)
       .collect(),
@@ -849,4 +930,58 @@ fn desktop_window() -> NativeWindow {
   };
 
   NativeWindow::new(handle.0)
+}
+
+/// Avoids querying an application view only for a verified absent cloak.
+fn apply_cloak(
+  cloaked: bool,
+  read: impl FnOnce() -> crate::Result<bool>,
+  set: impl FnOnce() -> crate::Result<()>,
+) -> crate::Result<()> {
+  if !cloaked && matches!(read(), Ok(false)) {
+    Ok(())
+  } else {
+    set()
+  }
+}
+
+#[cfg(test)]
+mod cloak_tests {
+  use super::apply_cloak;
+
+  #[test]
+  fn uncloaked_window_does_not_require_a_com_view() {
+    assert!(apply_cloak(false, || Ok(false), || panic!("COM must not be called")).is_ok());
+  }
+
+  #[test]
+  fn actual_cloak_is_cleared() {
+    let called = std::cell::Cell::new(false);
+    apply_cloak(false, || Ok(true), || { called.set(true); Ok(()) }).unwrap();
+    assert!(called.get());
+  }
+
+  #[test]
+  fn failed_read_still_attempts_the_setter() {
+    let called = std::cell::Cell::new(false);
+    apply_cloak(false, || Err(crate::Error::Platform("read failed".into())),
+      || { called.set(true); Ok(()) }).unwrap();
+    assert!(called.get());
+  }
+
+  #[test]
+  fn missing_view_and_closed_window_errors_are_preserved() {
+    for error in ["view not found", "window closed"] {
+      let result = apply_cloak(false, || Ok(true),
+        || Err(crate::Error::Platform(error.into())));
+      assert!(result.unwrap_err().to_string().contains(error));
+    }
+  }
+
+  #[test]
+  fn setting_a_cloak_never_skips_the_setter() {
+    let called = std::cell::Cell::new(false);
+    apply_cloak(true, || panic!("no read required"), || { called.set(true); Ok(()) }).unwrap();
+    assert!(called.get());
+  }
 }

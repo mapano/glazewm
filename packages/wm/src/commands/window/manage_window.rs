@@ -32,11 +32,72 @@ pub fn manage_window(
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
-  let Some(native_properties) =
-    check_is_manageable(&native_window).unwrap_or(None)
-  else {
-    return Ok(());
+  #[cfg(target_os = "windows")]
+  if config.value.general.game_desktop.enabled {
+    match crate::game_desktop::route_window(&native_window, state, config) {
+      Ok(true) => return Ok(()),
+      Err(error) => state.game_desktop.report(&error),
+      _ => {}
+    }
+    // A launch on Games must reach Work before the native ownership guard and
+    // the suspended-desktop fence. Workspace rules run normally on return.
+    crate::game_desktop::route_assigned_work_window(&native_window, state, config)?;
+    if state.game_desktop.suspended { return Ok(()); }
+    if let Some(home) = state.game_desktop.home {
+      // Check before check_is_manageable can uncloak another desktop's window.
+      match wm_platform::window_native_desktop(&native_window) {
+        Ok(owner) if owner == home => {}
+        Ok(owner) => {
+          tracing::debug!(hwnd = native_window.id().0, desktop = %uuid::Uuid::from_u128(owner),
+            "Window admission deferred: belongs to another native desktop");
+          return Ok(());
+        }
+        Err(error) => {
+          tracing::debug!(hwnd = native_window.id().0, error = ?error,
+            "Window admission deferred: native desktop ownership unavailable");
+          return Ok(());
+        }
+      }
+    }
+  }
+  let layout_before = crate::layout_memory::LayoutSnapshot::capture(state);
+  let previously_focused_container = state.focused_container();
+  let owner_workspace = state
+    .managed_owner_window(&native_window)
+    .and_then(|owner| owner.workspace());
+
+  // Spotify (2026-11-24) and Code (2026-11-25) stayed absent after a missed
+  // admission. Do not erase native errors with unwrap_or(None): cleanup now
+  // retries visible unmanaged windows through these same ownership/rule gates.
+  let native_properties = match check_is_manageable(&native_window) {
+    Ok(Some(properties)) => properties,
+    Ok(None) => return Ok(()),
+    Err(error) => {
+      tracing::debug!(hwnd = native_window.id().0, error = ?error,
+        "Window admission deferred: native properties unavailable");
+      return Ok(());
+    }
   };
+
+  // Excluded windows have never received WM effects. Do not cloak/show,
+  // resize, focus, or add a taskbar tab just to detach them again.
+  if config.ignores_on_manage(&native_properties) {
+    tracing::debug!(hwnd = native_window.id().0, process = native_properties.process_name,
+      "Window admission excluded by ignore rule");
+    if !state.ignored_windows.contains(&native_window) {
+      state.ignored_windows.push(native_window);
+    }
+    return Ok(());
+  }
+
+  // Mark only actual managed candidates, after filtering shell/helper and
+  // ignored windows. No cloak or taskbar removal has happened yet.
+  #[cfg(all(target_os = "windows", not(test)))]
+  if config.value.general.game_desktop.enabled {
+    if let Some(home) = state.game_desktop.home {
+      wm_platform::remember_window_desktop(&native_window, home)?;
+    }
+  }
 
   // Create the window instance. This may fail if the window handle has
   // already been destroyed.
@@ -44,6 +105,7 @@ pub fn manage_window(
     native_window,
     native_properties,
     target_parent,
+    owner_workspace,
     state,
     config
   ));
@@ -60,7 +122,36 @@ pub fn manage_window(
     config,
   )?;
 
+  let should_preserve_workspace_focus =
+    updated_window.as_ref().is_some_and(|window| {
+      should_preserve_workspace_focus(
+        previously_focused_container.as_ref(),
+        window,
+      )
+    });
+
+  if should_preserve_workspace_focus {
+    if let Some(previously_focused_container) =
+      previously_focused_container
+    {
+      set_focused_descendant(&previously_focused_container, None);
+      state.pending_sync.queue_focus_change();
+    }
+  }
+
   if let Some(window) = updated_window {
+    if !state.layout_memory.deferred.is_empty()
+      && state.managed_owner_window(&window.native()).is_none()
+    {
+      crate::layout_memory::restore_later_window(
+        &window,
+        &layout_before,
+        state,
+        config,
+      )?;
+    }
+    let current = state.window_from_native(&window.native());
+    let window = current.unwrap_or(window);
     info!("New window managed: {window}");
 
     state.emit_event(WmEvent::WindowManaged {
@@ -69,7 +160,9 @@ pub fn manage_window(
 
     // OS focus should be set to the newly added window in case it's not
     // already focused.
-    state.pending_sync.queue_focus_change();
+    if !should_preserve_workspace_focus {
+      state.pending_sync.queue_focus_change();
+    }
 
     // Normally, a `PlatformEvent::WindowFocused` event is what triggers
     // focus effects and workspace reordering to be applied. However, when
@@ -164,13 +257,26 @@ fn check_is_manageable(
   Ok(Some(native_properties))
 }
 
+fn target_parent_with_owner(
+  target_parent: Option<Container>,
+  owner_workspace: Option<Workspace>,
+) -> Option<Container> {
+  owner_workspace.map(Into::into).or(target_parent)
+}
+
 fn create_window(
   native_window: NativeWindow,
   native_properties: NativeWindowProperties,
   target_parent: Option<Container>,
+  owner_workspace: Option<Workspace>,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<WindowContainer> {
+  // A managed owner is the authoritative placement target, including
+  // during initial population when a monitor-derived parent is provided.
+  let target_parent =
+    target_parent_with_owner(target_parent, owner_workspace);
+
   let nearest_monitor = state
     .nearest_monitor(&native_window)
     .context("No nearest monitor.")?;
@@ -180,7 +286,7 @@ fn create_window(
     .context("No nearest workspace.")?;
 
   let gaps_config = config.value.gaps.clone();
-  let window_state =
+  let mut window_state =
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
   let initial_workspace = if target_parent.is_none() {
     initial_workspace_from_rules(&native_properties, state, config)?
@@ -191,16 +297,32 @@ fn create_window(
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, insert it using the configured tiling method.
   let insertion_target = match target_parent {
-    Some(parent) => WindowInsertionTarget::AtIndex {
-      target_parent: parent,
-      target_index: 0,
-    },
+    Some(parent) => insertion_target_for_parent(
+      &window_state,
+      parent,
+      &config.value.window_behavior.tiling_method,
+    )?,
     None => {
       insertion_target(&window_state, state, config, initial_workspace)?
     }
   };
 
   let target_workspace = insertion_target.target_workspace()?;
+  if target_workspace.is_layout_locked()
+    && window_state == WindowState::Tiling
+  {
+    window_state = WindowState::Floating(
+      config.value.window_behavior.state_defaults.floating.clone(),
+    );
+  }
+  let insertion_target = if window_state != WindowState::Tiling {
+    WindowInsertionTarget::AtIndex {
+      target_parent: target_workspace.clone().into(),
+      target_index: target_workspace.child_count(),
+    }
+  } else {
+    insertion_target
+  };
 
   let prefers_centered = config
     .value
@@ -420,6 +542,44 @@ fn insertion_target(
   })
 }
 
+fn insertion_target_for_parent(
+  window_state: &WindowState,
+  target_parent: Container,
+  tiling_method: &TilingMethod,
+) -> anyhow::Result<WindowInsertionTarget> {
+  if *window_state == WindowState::Tiling
+    && *tiling_method == TilingMethod::Bsp
+    && target_parent.is_workspace()
+  {
+    let workspace = target_parent
+      .as_workspace()
+      .cloned()
+      .context("Target parent is not a workspace.")?;
+
+    return Ok(bsp_insertion_target(&workspace).unwrap_or(
+      WindowInsertionTarget::AtIndex {
+        target_index: workspace.child_count(),
+        target_parent: workspace.into(),
+      },
+    ));
+  }
+
+  Ok(WindowInsertionTarget::AtIndex {
+    target_parent,
+    target_index: 0,
+  })
+}
+
+fn bsp_insertion_target(
+  target_workspace: &Workspace,
+) -> Option<WindowInsertionTarget> {
+  target_workspace
+    .descendant_focus_order()
+    .find(Container::is_tiling_window)
+    .and_then(|container| container.as_tiling_container().ok())
+    .map(|sibling| WindowInsertionTarget::BspSplit { sibling })
+}
+
 fn initial_workspace_from_rules(
   native_properties: &NativeWindowProperties,
   state: &mut WmState,
@@ -438,6 +598,19 @@ fn initial_workspace_from_rules(
   Ok(state.workspace_by_name(&workspace_name))
 }
 
+fn should_preserve_workspace_focus(
+  previously_focused_container: Option<&Container>,
+  new_window: &WindowContainer,
+) -> bool {
+  let previous_workspace =
+    previously_focused_container.and_then(CommonGetters::workspace);
+  let new_window_workspace = new_window.workspace();
+
+  previous_workspace
+    .zip(new_window_workspace)
+    .is_some_and(|(previous, new)| previous.id() != new.id())
+}
+
 fn attach_window_container(
   window: &Container,
   insertion_target: WindowInsertionTarget,
@@ -454,24 +627,52 @@ fn attach_window_container(
   }
 }
 
-fn attach_bsp_container(
+pub(crate) fn attach_bsp_container(
   window: &Container,
   sibling: &TilingContainer,
   gaps_config: &wm_common::GapsConfig,
 ) -> anyhow::Result<()> {
+  let split_container = wrap_bsp_sibling(sibling, gaps_config)?;
+  attach_container(window, &split_container.into(), None)?;
+  sibling.workspace().context("No workspace.")?.set_next_split_direction(sibling.id(), None);
+  Ok(())
+}
+
+pub(crate) fn move_bsp_container(
+  window: &Container,
+  sibling: &TilingContainer,
+  gaps_config: &wm_common::GapsConfig,
+  state: &WmState,
+) -> anyhow::Result<()> {
+  let split_container = wrap_bsp_sibling(sibling, gaps_config)?;
+  // Use the normal move path: it transfers focus and removes obsolete
+  // source branches, including chains of single-child BSP splits.
+  crate::commands::container::move_container_within_tree(
+    window, &split_container.into(), 1, state,
+  )?;
+  sibling.workspace().context("No workspace.")?.set_next_split_direction(sibling.id(), None);
+  Ok(())
+}
+
+fn wrap_bsp_sibling(
+  sibling: &TilingContainer,
+  gaps_config: &wm_common::GapsConfig,
+) -> anyhow::Result<SplitContainer> {
   let target_parent = sibling.parent().context("No parent.")?;
-  let split_container = SplitContainer::new(
-    bsp_split_direction(sibling)?,
-    gaps_config.clone(),
-  );
+  let workspace = sibling.workspace().context("No workspace.")?;
+  let direction = workspace
+    .next_split_direction(sibling.id())
+    .unwrap_or(bsp_split_direction(sibling)?);
+  let split_container =
+    SplitContainer::new(direction, gaps_config.clone());
 
   wrap_in_split_container(
     &split_container,
     &target_parent,
-    &[sibling.clone()],
+    std::slice::from_ref(sibling),
   )?;
 
-  attach_container(window, &split_container.into(), None)
+  Ok(split_container)
 }
 
 fn bsp_split_direction(
@@ -488,13 +689,20 @@ fn bsp_split_direction(
 
 #[cfg(test)]
 mod tests {
-  use wm_common::{GapsConfig, TilingDirection};
+  use wm_common::{
+    GapsConfig, TilingDirection, TilingMethod, WindowState,
+  };
   use wm_platform::Rect;
 
-  use super::attach_bsp_container;
+  use super::{
+    attach_bsp_container, insertion_target_for_parent,
+    should_preserve_workspace_focus, target_parent_with_owner,
+    WindowInsertionTarget,
+  };
   use crate::{
     models::{
-      Container, Monitor, TilingContainer, TilingWindow, Workspace,
+      Container, Monitor, TilingContainer, TilingWindow, WindowContainer,
+      Workspace,
     },
     traits::{CommonGetters, TilingDirectionGetters, TilingSizeGetters},
   };
@@ -569,5 +777,82 @@ mod tests {
       .clone();
 
     assert_eq!(split.tiling_direction(), TilingDirection::Vertical);
+  }
+
+  #[test]
+  fn bsp_insert_is_used_with_explicit_workspace_parent() {
+    let existing = TilingWindow::mock().call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![existing.clone().into()])
+      .call();
+
+    let target = insertion_target_for_parent(
+      &WindowState::Tiling,
+      workspace.into(),
+      &TilingMethod::Bsp,
+    )
+    .unwrap();
+
+    assert!(matches!(
+      target,
+      WindowInsertionTarget::BspSplit { sibling }
+        if sibling.id() == existing.id()
+    ));
+  }
+
+  #[test]
+  fn new_window_preserves_focus_when_target_workspace_is_not_focused() {
+    let previously_focused = TilingWindow::mock().call();
+    let _focused_workspace = Workspace::mock()
+      .name("focused".to_string())
+      .tiling_containers(vec![previously_focused.clone().into()])
+      .call();
+    let child = TilingWindow::mock().call();
+    let _owner_workspace = Workspace::mock()
+      .name("owner".to_string())
+      .tiling_containers(vec![child.clone().into()])
+      .call();
+    let previously_focused: Container = previously_focused.into();
+    let child: WindowContainer = child.into();
+
+    assert!(should_preserve_workspace_focus(
+      Some(&previously_focused),
+      &child,
+    ));
+  }
+
+  #[test]
+  fn owner_workspace_overrides_monitor_derived_parent() {
+    let monitor_workspace =
+      Workspace::mock().name("monitor-derived".to_string()).call();
+    let owner_workspace =
+      Workspace::mock().name("owner".to_string()).call();
+
+    let target = target_parent_with_owner(
+      Some(monitor_workspace.into()),
+      Some(owner_workspace.clone()),
+    )
+    .unwrap();
+
+    assert_eq!(target.id(), owner_workspace.id());
+  }
+
+  #[test]
+  fn owned_window_can_receive_focus_on_current_workspace() {
+    let previously_focused = TilingWindow::mock().call();
+    let child = TilingWindow::mock().call();
+    let _workspace = Workspace::mock()
+      .tiling_containers(vec![
+        previously_focused.clone().into(),
+        child.clone().into(),
+      ])
+      .call();
+    let previously_focused: Container = previously_focused.into();
+    let child: WindowContainer = child.into();
+
+    assert!(!should_preserve_workspace_focus(
+      Some(&previously_focused),
+      &child,
+    ));
   }
 }

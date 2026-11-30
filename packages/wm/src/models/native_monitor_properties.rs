@@ -20,6 +20,18 @@ pub struct NativeMonitorProperties {
 }
 
 impl NativeMonitorProperties {
+  /// Stable monitor key, preferring the OS device path over a transient
+  /// handle.
+  pub fn stable_key(&self) -> String {
+    #[cfg(target_os = "windows")]
+    {
+      self.device_path.clone().unwrap_or(self.device_name.clone())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+      self.device_uuid.clone()
+    }
+  }
   pub fn try_from(native_display: &Display) -> anyhow::Result<Self> {
     let display_device = native_display.main_device()?;
 

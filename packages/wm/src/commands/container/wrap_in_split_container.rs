@@ -12,6 +12,23 @@ pub fn wrap_in_split_container(
   target_parent: &Container,
   target_children: &[TilingContainer],
 ) -> anyhow::Result<()> {
+  anyhow::ensure!(
+    split_container.is_detached(),
+    "Split is already attached."
+  );
+  anyhow::ensure!(
+    !target_children.is_empty(),
+    "Cannot wrap an empty selection."
+  );
+  let mut ids = std::collections::HashSet::new();
+  for child in target_children {
+    anyhow::ensure!(
+      child.parent().as_ref() == Some(target_parent)
+        && target_parent.children().iter().any(|c| c.id() == child.id())
+        && ids.insert(child.id()),
+      "Split children must be distinct direct children of the target parent."
+    );
+  }
   let starting_index = target_children
     .iter()
     .map(CommonGetters::index)

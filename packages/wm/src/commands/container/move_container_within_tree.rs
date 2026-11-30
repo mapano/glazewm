@@ -27,8 +27,7 @@ pub fn move_container_within_tree(
   state: &WmState,
 ) -> anyhow::Result<()> {
   // Create iterator of parent, grandparent, and great-grandparent.
-  let ancestors =
-    container_to_move.ancestors().take(3).collect::<Vec<_>>();
+  let ancestors = container_to_move.ancestors().collect::<Vec<_>>();
 
   // Get lowest common ancestor (LCA) between `container_to_move` and
   // `target_parent`. This could be the `target_parent` itself.
@@ -55,12 +54,16 @@ pub fn move_container_within_tree(
   // Handle case where target parent is the LCA. For example, when swapping
   // sibling containers or moving a container to a direct ancestor.
   if *target_parent == lowest_common_ancestor {
-    return move_to_lowest_common_ancestor(
+    move_to_lowest_common_ancestor(
       container_to_move,
       &lowest_common_ancestor,
       target_index,
       state,
-    );
+    )?;
+    for ancestor in &ancestors {
+      flatten_child_split_containers(ancestor)?;
+    }
+    return Ok(());
   }
 
   // Get ancestor of `container_to_move` that is a direct child of the LCA.
@@ -123,7 +126,7 @@ pub fn move_container_within_tree(
   // After moving the container, flatten any redundant split containers.
   // For example, in the layout V[1 H[2]] where container 1 is moved down
   // to become V[H[1 2]], this will then need to be flattened to V[1 2].
-  for ancestor in ancestors.iter().rev() {
+  for ancestor in &ancestors {
     flatten_child_split_containers(ancestor)?;
   }
 

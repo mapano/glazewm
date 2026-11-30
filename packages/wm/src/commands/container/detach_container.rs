@@ -44,11 +44,20 @@ pub fn detach_container(child_to_remove: Container) -> anyhow::Result<()> {
       tiling_siblings.iter().fold(0.0, |sum, container| {
         sum + container.tiling_size() - MIN_TILING_SIZE
       });
+    #[allow(clippy::cast_precision_loss)]
+    let fallback_resize_factor = if tiling_siblings.is_empty() {
+      0.0
+    } else {
+      1.0 / tiling_siblings.len() as f32
+    };
 
     // Adjust size of the siblings based on the freed up space.
     for sibling in &tiling_siblings {
-      let resize_factor =
-        (sibling.tiling_size() - MIN_TILING_SIZE) / available_size;
+      let resize_factor = if available_size.abs() <= f32::EPSILON {
+        fallback_resize_factor
+      } else {
+        (sibling.tiling_size() - MIN_TILING_SIZE) / available_size
+      };
 
       let size_delta = resize_factor * child_to_remove.tiling_size();
       sibling.set_tiling_size(sibling.tiling_size() + size_delta);
@@ -56,4 +65,36 @@ pub fn detach_container(child_to_remove: Container) -> anyhow::Result<()> {
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::detach_container;
+  use crate::{
+    models::{TilingWindow, Workspace},
+    traits::{TilingSizeGetters, MIN_TILING_SIZE},
+  };
+
+  #[test]
+  fn detach_distributes_space_when_all_siblings_are_at_minimum() {
+    let removed = TilingWindow::mock()
+      .tiling_size(1.0 - 2.0 * MIN_TILING_SIZE)
+      .call();
+    let first = TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let second = TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let _workspace = Workspace::mock()
+      .tiling_containers(vec![
+        removed.clone().into(),
+        first.clone().into(),
+        second.clone().into(),
+      ])
+      .call();
+
+    detach_container(removed.into()).unwrap();
+
+    assert!(first.tiling_size().is_finite());
+    assert!(second.tiling_size().is_finite());
+    assert!((first.tiling_size() - 0.5).abs() < f32::EPSILON);
+    assert!((second.tiling_size() - 0.5).abs() < f32::EPSILON);
+  }
 }

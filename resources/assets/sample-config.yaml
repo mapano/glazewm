@@ -1,4 +1,15 @@
 general:
+  # Native Windows desktop isolation for fullscreen games (optional).
+  game_desktop:
+    enabled: false
+    name: 'Gry'
+    game_directories: []
+    # Application names explicitly marked as games in the assignment dialog.
+    game_processes: []
+    enter_commands: []
+    leave_commands: []
+  # Retain layout snapshots for saving, undo and restoration (off by default).
+  remember_window_layout: false
   # Commands to run when the WM has started. This is useful for running a
   # script or launching another application.
   # Example: The below command launches Zebar.
@@ -21,6 +32,11 @@ general:
   workspace_switch_animation:
     # Whether to slide windows when switching workspaces.
     enabled: false
+    # Renderer for workspace switching animation.
+    # - 'gdi': Stable screenshot overlay.
+    # - 'dcomp': Experimental DirectComposition renderer.
+    # - 'auto': Prefer the best available renderer.
+    renderer: 'gdi'
     # Animation duration in milliseconds.
     duration_ms: 120
     # Delay between animation frames in milliseconds.
@@ -41,6 +57,12 @@ general:
   # - 'place_in_corner': Artifically hides the window by placing it in the corner of the
   #   monitor. On macOS, this is always used instead of cloak/hide.
   hide_method: 'cloak'
+
+  # Exact process names without .exe; other apps use hide_method above.
+  # Example for applications incompatible with DWM cloak:
+  # hide_method_overrides:
+  #   zen: hide
+  hide_method_overrides: {}
 
   # Affects which windows get shown in the native Windows taskbar. Has no
   # effect if `hide_method: 'hide'`.
@@ -113,6 +135,10 @@ window_behavior:
   # - 'split_tree': Existing i3-like behavior.
   # - 'bsp': Split the focused tiling window along its longest side.
   tiling_method: 'split_tree'
+
+  # Optional workspace where windows that open in borderless fullscreen are
+  # placed. The workspace name must exist in the `workspaces` list.
+  # borderless_fullscreen_workspace: 'games'
 
   # Sets the default options for when a new window is created. This also
   # changes the defaults for when the state change commands, like

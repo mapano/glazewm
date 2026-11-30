@@ -25,6 +25,7 @@ use crate::{
 #[derive(Clone)]
 pub struct NonTilingWindow(Rc<RefCell<NonTilingWindowInner>>);
 
+#[derive(Clone)]
 struct NonTilingWindowInner {
   id: Uuid,
   parent: Option<Container>,
@@ -36,6 +37,7 @@ struct NonTilingWindowInner {
   prev_state: Option<WindowState>,
   insertion_target: Option<InsertionTarget>,
   display_state: DisplayState,
+  app_hidden: bool,
   border_delta: RectDelta,
   has_pending_dpi_adjustment: bool,
   floating_placement: Rect,
@@ -45,6 +47,15 @@ struct NonTilingWindowInner {
 }
 
 impl NonTilingWindow {
+  /// Captures independent field values for restoring a failed transaction.
+  pub(crate) fn checkpoint(&self) -> Box<dyn Fn()> {
+    let target = self.clone();
+    let saved = self.0.borrow().clone();
+    Box::new(move || {
+      *target.0.borrow_mut() = saved.clone();
+    })
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub fn new(
     id: Option<Uuid>,
@@ -70,6 +81,7 @@ impl NonTilingWindow {
       prev_state,
       insertion_target,
       display_state: DisplayState::Shown,
+      app_hidden: false,
       border_delta,
       has_pending_dpi_adjustment: false,
       floating_placement,
@@ -99,7 +111,7 @@ impl NonTilingWindow {
       Some(self.state())
     };
 
-    TilingWindow::new(
+    let converted = TilingWindow::new(
       Some(self.id()),
       self.native().clone(),
       self.native_properties().clone(),
@@ -110,7 +122,12 @@ impl NonTilingWindow {
       gaps_config,
       self.done_window_rules(),
       self.active_drag(),
-    )
+    );
+    converted.set_display_state(self.display_state());
+    converted
+      .set_has_pending_dpi_adjustment(self.has_pending_dpi_adjustment());
+    converted.set_app_hidden(self.app_hidden());
+    converted
   }
 
   pub fn to_dto(&self) -> anyhow::Result<ContainerDto> {

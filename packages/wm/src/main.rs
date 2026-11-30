@@ -15,11 +15,6 @@ use std::{env, path::PathBuf, process, time::Duration};
 
 use anyhow::{Context, Error};
 use tokio::{process::Command, signal};
-use tracing::Level;
-use tracing_subscriber::{
-  fmt::{self, writer::MakeWriterExt},
-  layer::SubscriberExt,
-};
 use wm_common::{AppCommand, InvokeCommand, Verbosity, WmEvent};
 #[cfg(target_os = "macos")]
 use wm_platform::DispatcherExtMacOs;
@@ -30,21 +25,35 @@ use wm_platform::{
 };
 
 use crate::{
-  ipc_server::IpcServer, sys_tray::SystemTray, user_config::UserConfig,
-  wm::WindowManager,
+  ipc_server::IpcServer, sys_tray::SystemTray, traits::CommonGetters,
+  user_config::UserConfig, wm::WindowManager,
 };
 
 mod commands;
+mod diagnostics;
+#[cfg(test)]
+mod event_performance_tests;
+mod event_preparation;
 mod events;
 mod ipc_server;
+mod ignored_windows;
+mod layout;
+mod layout_memory;
+#[cfg(target_os = "windows")]
+mod game_desktop;
 mod models;
 mod pending_sync;
+mod shared;
+mod sync_tasks;
 mod sys_tray;
 mod traits;
 mod user_config;
 mod wm;
 mod wm_state;
+mod worker_lifecycle;
 
+#[cfg(all(test, target_os = "windows"))]
+mod layout_integration_tests;
 #[cfg(test)]
 mod test_utils;
 
@@ -61,38 +70,54 @@ fn main() -> anyhow::Result<()> {
     verbosity,
   } = app_command
   {
+    // Acquire exclusivity before opening the shared log files.
+    let _single_instance = SingleInstance::new()?;
+    let _logging = diagnostics::setup_logging(&verbosity)?;
     let rt = tokio::runtime::Runtime::new()?;
     let (event_loop, dispatcher) = EventLoop::new()?;
 
-    let task_handle = std::thread::spawn(move || {
-      rt.block_on(async {
-        let start_res =
-          start_wm(config_path, verbosity, &dispatcher).await;
-
-        if let Err(err) = &start_res {
-          // If unable to start the WM, the error is fatal and a message
-          // dialog is shown.
-          tracing::error!("{:?}", err);
-          dispatcher.show_error_dialog("Fatal error", &err.to_string());
-        }
-
-        if let Err(err) = dispatcher.stop_event_loop() {
-          // Forcefully exit the process to ensure the event loop is
-          // stopped.
-          tracing::error!("Failed to stop event loop gracefully: {}", err);
+    let (completion_tx, completion_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+      .name("glazewm-worker".into())
+      .spawn(move || {
+        let completion = worker_lifecycle::run(
+          || {
+            // Keep runtime shutdown inside the fatal boundary. Background
+            // blocking work must not hold process shutdown indefinitely.
+            let result = std::panic::catch_unwind(
+              std::panic::AssertUnwindSafe(|| {
+                rt.block_on(start_wm(config_path, verbosity, &dispatcher))
+              }),
+            );
+            rt.shutdown_timeout(Duration::from_secs(1));
+            match result {
+              Ok(result) => result,
+              Err(payload) => std::panic::resume_unwind(payload),
+            }
+          },
+          || dispatcher.stop_event_loop().map_err(Into::into),
+        );
+        if completion.stop_failed {
           process::exit(1);
         }
-
-        start_res
-      })
-    });
+        let _ = completion_tx.send(completion.result);
+      })?;
 
     // Run event loop (blocks until shutdown). This must be on the main
     // thread for macOS compatibility.
-    event_loop.run()?;
-
-    // Wait for clean exit of the WM.
-    task_handle.join().unwrap()
+    let loop_result = event_loop.run();
+    // If the native loop exits first, dispatcher calls in the worker may
+    // no longer complete. Never join that worker without a deadline.
+    match completion_rx.recv_timeout(Duration::from_secs(5)) {
+      Ok(result) => {
+        loop_result?;
+        result
+      }
+      Err(error) => {
+        tracing::error!("Event loop ended without WM completion: {error}; loop result: {loop_result:?}");
+        process::exit(1);
+      }
+    }
   } else {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(wm_cli::start(args))
@@ -105,10 +130,7 @@ async fn start_wm(
   verbosity: Verbosity,
   dispatcher: &Dispatcher,
 ) -> anyhow::Result<()> {
-  setup_logging(&verbosity)?;
-
-  // Ensure that only one instance of the WM is running.
-  let _single_instance = SingleInstance::new()?;
+  let _ = verbosity;
 
   #[cfg(target_os = "macos")]
   {
@@ -122,10 +144,15 @@ async fn start_wm(
 
   // Parse and validate user config.
   let mut config = UserConfig::new(config_path)?;
+  tracing::info!(config = %config.path.display(), "Loaded configuration");
 
   // Add application icon to system tray.
   let mut tray = SystemTray::new(&config.path, dispatcher.clone())?;
 
+  // Subscribe before population so initial cloak/show acknowledgements
+  // cannot be lost during native synchronization.
+  let mut window_listener = WindowListener::new(dispatcher)?;
+  let mut display_listener = DisplayListener::new(dispatcher)?;
   let mut wm = WindowManager::new(&mut config, dispatcher.clone())?;
 
   let mut ipc_server = IpcServer::start().await?;
@@ -151,8 +178,6 @@ async fn start_wm(
   }
 
   // Start listening for platform events after populating initial state.
-  let mut window_listener = WindowListener::new(dispatcher)?;
-  let mut display_listener = DisplayListener::new(dispatcher)?;
   let mut mouse_listener = MouseListener::new(
     if config.value.general.focus_follows_cursor {
       &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
@@ -183,9 +208,79 @@ async fn start_wm(
   let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
   cleanup_interval
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+  let mut layout_tick = tokio::time::interval(Duration::from_millis(4));
+  #[cfg(target_os = "windows")]
+  let mut game_desktop_tick = tokio::time::interval(Duration::from_millis(250));
+  #[cfg(target_os = "windows")]
+  let mut last_preview = std::time::Instant::now();
+  layout_tick
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
   loop {
     let res = tokio::select! {
+      _ = layout_tick.tick() => {
+        wm.unmanaged_event_summary.flush(std::time::Instant::now());
+        #[cfg(target_os = "windows")]
+        crate::commands::general::advance_workspace_animation(&mut wm.state);
+        #[cfg(target_os = "windows")]
+        if !wm.state.is_paused && !wm.state.game_desktop.suspended && last_preview.elapsed() >= Duration::from_millis(32) {
+          crate::events::update_drop_preview(&mut wm.state, &config);
+          last_preview = std::time::Instant::now();
+        }
+        if !wm.state.is_paused {
+          let due = wm.state.layout_memory.sync_tasks.due(std::time::Instant::now());
+          for (id, operation) in &due {
+            if let Some(container) = wm.state.container_by_id(*id) {
+              match operation {
+                crate::sync_tasks::Operation::Focus => { wm.state.pending_sync.queue_focus_retry(); },
+                crate::sync_tasks::Operation::Cursor => { wm.state.pending_sync.queue_cursor_jump(); },
+                crate::sync_tasks::Operation::Minimize => {},
+                crate::sync_tasks::Operation::ZOrder => {
+                  if let Some(workspace) = container.workspace() {
+                    wm.state.pending_sync.queue_workspace_to_reorder(workspace);
+                  }
+                },
+                _ => { wm.state.pending_sync.queue_container_to_redraw(container); },
+              }
+            } else {
+              wm.state.layout_memory.sync_tasks.failures.remove(&(*id, *operation));
+            }
+          }
+          let retry = wm.state.layout_memory.sync_failures.iter()
+            .filter(|(_, failure)| failure.attempts < 5 && failure.next_attempt <= std::time::Instant::now())
+            .map(|(id, _)| *id).collect::<Vec<_>>();
+          for id in &retry {
+            if let Some(window) = wm.state.container_by_id(*id) { wm.state.pending_sync.queue_container_to_redraw(window); }
+            else { wm.state.layout_memory.sync_failures.remove(id); }
+          }
+          let global_retry = wm.state.layout_memory.global_sync_failure.as_ref().is_some_and(|f| f.attempts < 5 && f.next_attempt <= std::time::Instant::now());
+          if !retry.is_empty() || !due.is_empty() || global_retry {
+            if let Err(error) = crate::commands::general::platform_sync(&mut wm.state, &config) {
+              wm.state.layout_memory.error = Some(error.to_string());
+            }
+          }
+        }
+        if !wm.state.is_paused && wm.state.layout_memory.dirty_since
+          .is_some_and(|time| time.elapsed() >= Duration::from_millis(750)) {
+          if let Err(error) = WindowManager::save_layout(&mut wm.state, &config) {
+            wm.state.layout_memory.error = Some(error.to_string());
+            wm.state.layout_memory.dirty_since = None;
+          }
+        }
+        Ok(())
+      },
+      _ = async {
+        #[cfg(target_os = "windows")]
+        game_desktop_tick.tick().await;
+        #[cfg(not(target_os = "windows"))]
+        std::future::pending::<()>().await;
+      } => {
+        #[cfg(target_os = "windows")]
+        if let Err(error) = crate::game_desktop::poll(&mut wm.state, &mut config) {
+          wm.state.game_desktop.report(&error);
+        }
+        Ok(())
+      },
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
         break;
@@ -199,11 +294,14 @@ async fn start_wm(
         break;
       },
       Some(event) = mouse_listener.next_event() => {
-        tracing::debug!("Received mouse event: {:?}", event);
+        tracing::trace!("Received mouse event: {:?}", event);
         wm.process_event(PlatformEvent::Mouse(event), &mut config)
       },
       Some(event) = window_listener.next_event() => {
-        tracing::debug!("Received window event: {:?}", event);
+        if !matches!(event, wm_platform::WindowEvent::MovedOrResized { .. }) {
+          tracing::debug!("Received window event: {:?}", event);
+        }
+        wm.unmanaged_event_summary.flush(std::time::Instant::now());
         wm.process_event(PlatformEvent::Window(event), &mut config)
       },
       Some(()) = display_listener.next_event() => {
@@ -218,7 +316,7 @@ async fn start_wm(
         if wm.state.is_paused {
           Ok(())
         } else {
-          wm.state.cleanup_invalid_windows()
+          wm.cleanup_invalid_windows(&mut config)
         }
       },
       Some((
@@ -257,7 +355,7 @@ async fn start_wm(
         ) {
           keybinding_listener.update(
             &config
-              .active_keybinding_configs(&wm.state.binding_modes, false)
+              .active_keybinding_configs(&wm.state.binding_modes, wm.state.is_paused)
               .flat_map(|kb| kb.bindings)
               .collect::<Vec<_>>(),
           );
@@ -288,45 +386,15 @@ async fn start_wm(
 
     if let Err(err) = res {
       tracing::error!("{:?}", err);
-      dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
+      // A modal dialog for an asynchronous window error steals focus and
+      // blocks the event loop, producing another burst of stale events.
+      // Keep the failure visible through layout-status and the error log.
+      wm.state.layout_memory.error = Some(format!("{err:#}"));
     }
   }
 
   tracing::info!("Window manager shutting down.");
   wm.cleanup(&mut config, &mut ipc_server);
-
-  Ok(())
-}
-
-/// Initialize logging with the specified verbosity level.
-///
-/// Error logs are saved to `~/.glzr/glazewm/errors.log`.
-fn setup_logging(verbosity: &Verbosity) -> anyhow::Result<()> {
-  let error_log_dir = home::home_dir()
-    .context("Unable to get home directory.")?
-    .join(".glzr/glazewm/");
-
-  let error_writer =
-    tracing_appender::rolling::never(error_log_dir, "errors.log");
-
-  let subscriber = tracing_subscriber::registry()
-    .with(
-      // Output to stdout with specified verbosity level.
-      fmt::Layer::new()
-        .with_writer(std::io::stdout.with_max_level(verbosity.level())),
-    )
-    .with(
-      // Output to error log file.
-      fmt::Layer::new()
-        .with_writer(error_writer.with_max_level(Level::ERROR)),
-    );
-
-  tracing::subscriber::set_global_default(subscriber)?;
-
-  tracing::info!(
-    "Starting WM with log level {:?}.",
-    verbosity.level().to_string()
-  );
 
   Ok(())
 }

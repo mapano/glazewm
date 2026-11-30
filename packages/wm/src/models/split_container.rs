@@ -27,6 +27,7 @@ use crate::{
 #[derive(Clone)]
 pub struct SplitContainer(Rc<RefCell<SplitContainerInner>>);
 
+#[derive(Clone)]
 struct SplitContainerInner {
   id: Uuid,
   parent: Option<Container>,
@@ -38,6 +39,15 @@ struct SplitContainerInner {
 }
 
 impl SplitContainer {
+  /// Captures independent field values for restoring a failed transaction.
+  pub(crate) fn checkpoint(&self) -> Box<dyn Fn()> {
+    let target = self.clone();
+    let saved = self.0.borrow().clone();
+    Box::new(move || {
+      *target.0.borrow_mut() = saved.clone();
+    })
+  }
+
   pub fn new(
     tiling_direction: TilingDirection,
     gaps_config: GapsConfig,

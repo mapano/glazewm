@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use std::collections::HashSet;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -14,7 +16,6 @@ use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 use crate::{
   commands::{
     container::set_focused_descendant,
-    general::platform_sync,
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
     window::{manage_window, unmanage_window},
   },
@@ -28,6 +29,18 @@ use crate::{
 };
 
 pub struct WmState {
+  #[cfg(target_os = "windows")]
+  pub game_desktop: crate::game_desktop::GameDesktopState,
+  #[cfg(test)]
+  pub test_platform_sync: crate::test_utils::TestPlatformSync,
+  #[cfg(target_os = "windows")]
+  pub drop_preview: Option<wm_platform::DropPreview>,
+  #[cfg(target_os = "windows")]
+  pub workspace_animation:
+    Option<crate::commands::general::WorkspaceAnimation>,
+  pub layout_memory: crate::layout_memory::LayoutMemory,
+  /// Events are published only after validating a layout transaction.
+  pub buffered_events: std::cell::RefCell<Option<Vec<WmEvent>>>,
   /// Root node of the container tree. Monitors are the children of the
   /// root node, followed by workspaces, then split containers/windows.
   pub root_container: RootContainer,
@@ -59,7 +72,7 @@ pub struct WmState {
 
   /// Windows that the WM should ignore. Windows can be added via the
   /// `ignore` command.
-  pub ignored_windows: Vec<NativeWindow>,
+  pub ignored_windows: crate::ignored_windows::IgnoredWindows,
 
   /// Whether the WM is paused.
   pub is_paused: bool,
@@ -78,12 +91,37 @@ pub struct WmState {
 }
 
 impl WmState {
+  /// Enables normal event publication in an inert initialized fixture.
+  #[cfg(test)]
+  pub fn test_finish_initialization(&mut self) {
+    self.has_initialized = true;
+  }
+  /// Reconnects the actual event sender for isolated event-publication
+  /// tests.
+  #[cfg(test)]
+  pub fn test_event_receiver(
+    &mut self,
+  ) -> mpsc::UnboundedReceiver<WmEvent> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    self.event_tx = sender;
+    receiver
+  }
   pub fn new(
     dispatcher: Dispatcher,
     event_tx: mpsc::UnboundedSender<WmEvent>,
     exit_tx: mpsc::UnboundedSender<()>,
   ) -> Self {
     Self {
+      #[cfg(target_os = "windows")]
+      game_desktop: crate::game_desktop::GameDesktopState::default(),
+      #[cfg(test)]
+      test_platform_sync: crate::test_utils::TestPlatformSync::default(),
+      #[cfg(target_os = "windows")]
+      drop_preview: None,
+      #[cfg(target_os = "windows")]
+      workspace_animation: None,
+      layout_memory: crate::layout_memory::LayoutMemory::default(),
+      buffered_events: std::cell::RefCell::new(None),
       root_container: RootContainer::new(),
       dispatcher,
       pending_sync: PendingSync::default(),
@@ -91,7 +129,7 @@ impl WmState {
       recent_workspace_name: None,
       unmanaged_or_minimized_timestamp: None,
       binding_modes: Vec::new(),
-      ignored_windows: Vec::new(),
+      ignored_windows: Default::default(),
       is_paused: false,
       is_focus_synced: false,
       has_initialized: false,
@@ -160,7 +198,6 @@ impl WmState {
       self.pending_sync.queue_workspace_to_reorder(workspace);
     }
 
-    platform_sync(self, config)?;
     self.has_initialized = true;
 
     Ok(())
@@ -336,6 +373,39 @@ impl WmState {
       .windows()
       .into_iter()
       .find(|window| &*window.native() == native_window)
+  }
+
+  /// Gets the nearest managed owner in the native owner chain.
+  pub fn managed_owner_window(
+    &self,
+    native_window: &NativeWindow,
+  ) -> Option<WindowContainer> {
+    #[cfg(target_os = "windows")]
+    {
+      let mut seen_owner_ids = HashSet::new();
+      let mut owner = native_window.owner_window();
+
+      while let Some(current_owner) = owner {
+        if !seen_owner_ids.insert(current_owner.id()) {
+          return None;
+        }
+
+        if let Some(managed_owner) =
+          self.window_from_native(&current_owner)
+        {
+          return Some(managed_owner);
+        }
+
+        owner = current_owner.owner_window();
+      }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+      let _ = native_window;
+    }
+
+    None
   }
 
   pub fn workspace_by_name(
@@ -529,17 +599,27 @@ impl WmState {
 
   /// Gets windows that should be redrawn.
   ///
-  /// When redrawing after a command that changes a window's type (e.g.
-  /// tiling -> floating), the original detached window might still be
-  /// queued for a redraw and should be filtered out.
+  /// Pending containers can belong to a replaced or detached subtree.
+  /// Resolve their identities against the committed tree so that stale
+  /// objects never reach native synchronization and replacements retain
+  /// their pending redraw.
   pub fn windows_to_redraw(&self) -> Vec<WindowContainer> {
-    self
+    let requested: std::collections::HashSet<_> = self
       .pending_sync
       .containers_to_redraw()
       .values()
       .flat_map(CommonGetters::self_and_descendants)
-      .filter(|container| !container.is_detached())
-      .filter_map(|container| container.try_into().ok())
+      .map(|container| container.id())
+      .collect();
+    self
+      .windows()
+      .into_iter()
+      .filter(|window| {
+        requested.contains(&window.id())
+          || window
+            .ancestors()
+            .any(|ancestor| requested.contains(&ancestor.id()))
+      })
       .collect()
   }
 
@@ -556,6 +636,10 @@ impl WmState {
   /// from being emitted via IPC server before the initial state is
   /// prepared.
   pub fn emit_event(&self, event: WmEvent) {
+    if let Some(events) = self.buffered_events.borrow_mut().as_mut() {
+      events.push(event);
+      return;
+    }
     if self.has_initialized
       && (!self.is_paused || matches!(event, WmEvent::PauseChanged { .. }))
     {
@@ -683,9 +767,24 @@ impl WmState {
 
 impl Drop for WmState {
   fn drop(&mut self) {
+    // Tests must not touch a desktop. During panic unwinding, walking a
+    // partially mutated/borrowed tree could panic again and abort before
+    // the worker boundary can report the failure. The external Windows
+    // watcher performs best-effort recovery from its own window list.
+    if cfg!(test) || std::thread::panicking() {
+      return;
+    }
     let managed_windows = self.windows();
 
     for window in &managed_windows {
+      #[cfg(target_os = "windows")]
+      if self.game_desktop.home.is_some_and(|home| {
+        wm_platform::current_native_desktop().ok() != Some(home)
+          || wm_platform::window_native_desktop(&window.native()).is_ok_and(|owner| owner != home)
+      }) {
+        // Never show or reposition windows belonging to another native desktop.
+        continue;
+      }
       // Redraw windows to their intended positions. On macOS, this will
       // unhide windows that are on other workspaces.
       if let Ok(rect) = window.to_rect() {
@@ -697,6 +796,9 @@ impl Drop for WmState {
       // Reset any effects on Windows.
       #[cfg(target_os = "windows")]
       {
+        if let Err(err) = window.native().set_cloaked(false) {
+          warn!("Failed to uncloak window on cleanup: {:?}", err);
+        }
         if let Err(err) = window.native().show() {
           warn!("Failed to show window: {:?}", err);
         }

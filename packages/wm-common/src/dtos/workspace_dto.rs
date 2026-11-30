@@ -10,6 +10,8 @@ use crate::TilingDirection;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceDto {
+  #[serde(default)]
+  pub is_layout_locked: bool,
   pub id: Uuid,
   pub name: String,
   pub display_name: Option<String>,

@@ -14,6 +14,27 @@ pub fn toggle_tiling_direction(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  if config.value.window_behavior.tiling_method
+    == wm_common::TilingMethod::Bsp
+  {
+    let workspace = container.workspace().context("No workspace.")?;
+    let direction = workspace
+      .next_split_direction(container.id())
+      .or_else(|| {
+        container
+          .direction_container()
+          .map(|parent| parent.tiling_direction())
+      })
+      .unwrap_or(workspace.tiling_direction())
+      .inverse();
+    workspace
+      .set_next_split_direction(container.id(), Some(direction.clone()));
+    state.emit_event(WmEvent::TilingDirectionChanged {
+      direction_container: container.to_dto()?,
+      new_tiling_direction: direction,
+    });
+    return Ok(());
+  }
   let direction_container = match container {
     Container::TilingWindow(tiling_window) => {
       toggle_window_direction(tiling_window, config)
@@ -86,6 +107,20 @@ pub fn set_tiling_direction(
   config: &UserConfig,
   tiling_direction: &TilingDirection,
 ) -> anyhow::Result<()> {
+  if config.value.window_behavior.tiling_method
+    == wm_common::TilingMethod::Bsp
+  {
+    let workspace = container.workspace().context("No workspace.")?;
+    workspace.set_next_split_direction(
+      container.id(),
+      Some(tiling_direction.clone()),
+    );
+    state.emit_event(WmEvent::TilingDirectionChanged {
+      direction_container: container.to_dto()?,
+      new_tiling_direction: tiling_direction.clone(),
+    });
+    return Ok(());
+  }
   let direction_container = container
     .direction_container()
     .context("No direction container.")?;

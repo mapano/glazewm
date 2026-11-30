@@ -4,56 +4,99 @@ use crate::{
   traits::{CommonGetters, TilingDirectionGetters},
 };
 
-/// Flattens any redundant split containers at the top-level of the given
-/// parent container.
-///
-/// For example:
-/// ```ignore,compile_fail
-/// H[1 H[V[2, 3]]] -> H[1, 2, 3]
-/// H[1 H[2, 3]] -> H[1, 2, 3]
-/// H[V[1]] -> V[1]
-/// ```
+/// Removes redundant wrappers without changing their children's geometry.
+/// BSP retains binary same-axis branches; split-tree may merge them.
 pub fn flatten_child_split_containers(
   parent: &Container,
 ) -> anyhow::Result<()> {
-  if let Ok(parent) = parent.as_direction_container() {
-    // Get children that are either tiling windows or split containers.
-    let tiling_children = parent
-      .children()
-      .into_iter()
-      .filter(|child| child.is_tiling_window() || child.is_split())
-      .collect::<Vec<_>>();
-
-    if tiling_children.len() == 1 {
-      // Handle case where the parent is a split container and has a
-      // single split container child.
-      if let Some(split_child) = tiling_children[0].as_split() {
-        flatten_split_container(split_child.clone())?;
-        parent.set_tiling_direction(parent.tiling_direction().inverse());
+  let Ok(direction_parent) = parent.as_direction_container() else {
+    return Ok(());
+  };
+  if parent.is_split() && parent.is_detached() {
+    return Ok(());
+  }
+  let is_bsp = parent.workspace().is_some_and(|workspace| {
+    workspace.tiling_method() == wm_common::TilingMethod::Bsp
+  });
+  loop {
+    let children = parent.tiling_children().collect::<Vec<_>>();
+    let mut changed = false;
+    for child in &children {
+      let Some(split) = child.as_split() else {
+        continue;
+      };
+      if children.len() == 1 {
+        let direction = split.tiling_direction();
+        flatten_split_container(split.clone())?;
+        direction_parent.set_tiling_direction(direction);
+        changed = true;
+        break;
       }
-    } else {
-      let split_children = tiling_children
-        .into_iter()
-        .filter_map(|child| child.as_split().cloned())
-        .collect::<Vec<_>>();
-
-      for split_child in split_children.iter().filter(|split_child| {
-        split_child.tiling_direction() == parent.tiling_direction()
-      }) {
-        // Additionally flatten redundant top-level split containers in
-        // the child.
-        if split_child.child_count() == 1 {
-          if let Some(split_grandchild) =
-            split_child.children()[0].as_split()
-          {
-            flatten_split_container(split_grandchild.clone())?;
-          }
-        }
-
-        flatten_split_container(split_child.clone())?;
+      if split.child_count() == 1
+        || (!is_bsp
+          && split.tiling_direction()
+            == direction_parent.tiling_direction())
+      {
+        flatten_split_container(split.clone())?;
+        changed = true;
+        break;
       }
     }
+    if !changed {
+      break;
+    }
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::{TilingDirection, TilingMethod};
+
+  use super::*;
+  use crate::{
+    models::{Monitor, SplitContainer, TilingWindow, Workspace},
+    traits::PositionGetters,
+  };
+
+  #[test]
+  fn same_axis_wrapper_preserves_geometry() {
+    let a = TilingWindow::mock().call();
+    let b = TilingWindow::mock().call();
+    let split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![a.clone().into(), b.clone().into()])
+      .call();
+    let workspace = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![split.into()])
+      .call();
+    let _monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+    let before = (a.to_rect().unwrap(), b.to_rect().unwrap());
+    flatten_child_split_containers(&workspace.clone().into()).unwrap();
+    assert_eq!(before, (a.to_rect().unwrap(), b.to_rect().unwrap()));
   }
 
-  Ok(())
+  #[test]
+  fn bsp_keeps_same_axis_binary_branches() {
+    let split = SplitContainer::mock()
+      .tiling_containers(vec![
+        TilingWindow::mock().call().into(),
+        TilingWindow::mock().call().into(),
+      ])
+      .call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![
+        split.clone().into(),
+        TilingWindow::mock().call().into(),
+      ])
+      .call();
+    workspace.set_tiling_method(TilingMethod::Bsp);
+    let _monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+    flatten_child_split_containers(&workspace.clone().into()).unwrap();
+    assert_eq!(workspace.child_count(), 2);
+    assert_eq!(split.child_count(), 2);
+  }
 }

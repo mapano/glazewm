@@ -34,6 +34,7 @@ pub async fn start(args: Vec<String>) -> anyhow::Result<()> {
     // message is received.
     _ => {
       println!("{}", serde_json::to_string(&client_response)?);
+      client.close().await?;
     }
   }
 

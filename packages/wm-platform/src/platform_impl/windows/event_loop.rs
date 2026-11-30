@@ -187,7 +187,15 @@ impl EventLoop {
 
     // Start the message loop. Blocks until `WM_QUIT` is received.
     loop {
-      if unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {
+      // SAFETY: msg is writable and remains alive through dispatch.
+      let status = unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0;
+      if status == -1 {
+        // Read the error immediately after the failed API call.
+        let error = windows::core::Error::from_win32();
+        return Err(crate::Error::Platform(format!(
+          "GetMessageW failed: {error}"
+        )));
+      } else if status != 0 {
         unsafe {
           TranslateMessage(&raw const msg);
           DispatchMessageW(&raw const msg);

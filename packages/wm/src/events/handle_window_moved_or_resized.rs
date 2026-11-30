@@ -32,12 +32,27 @@ pub fn handle_window_moved_or_resized(
   is_interactive_end: bool,
   state: &mut WmState,
   config: &UserConfig,
+  mut reads: crate::event_preparation::Reads,
 ) -> anyhow::Result<()> {
   let found_window = state.window_from_native(native_window);
 
   if let Some(window) = found_window {
+    if window.app_hidden() {
+      return Ok(());
+    }
+    if window.is_tiling_window()
+      && (is_interactive_start || is_interactive_end)
+      && window.workspace().is_some_and(|w| w.is_layout_locked())
+    {
+      state.pending_sync.queue_container_to_redraw(window);
+      return Ok(());
+    }
     let old_frame_position = window.native_properties().frame;
-    let frame_position = try_warn!(window.native().frame());
+    let frame_position =
+      try_warn!(reads.frame.take().unwrap_or_else(|| window
+        .native()
+        .frame()
+        .map_err(|e| e.to_string())));
 
     window.update_native_properties(|properties| {
       properties.frame = frame_position.clone();
@@ -74,7 +89,11 @@ pub fn handle_window_moved_or_resized(
     }
 
     let old_is_maximized = window.native_properties().is_maximized;
-    let is_maximized = try_warn!(window.native().is_maximized());
+    let is_maximized =
+      try_warn!(reads.maximized.take().unwrap_or_else(|| window
+        .native()
+        .is_maximized()
+        .map_err(|e| e.to_string())));
 
     // Ignore duplicate move/resize events. Window position changes can
     // trigger multiple events. For example, restoring from maximized can
@@ -172,6 +191,7 @@ pub fn handle_window_moved_or_resized(
 
       window.set_active_drag(Some(ActiveDrag {
         operation: None,
+        previous_position: None,
         is_from_floating: matches!(
           window.state(),
           WindowState::Floating(_)
@@ -202,7 +222,7 @@ pub fn handle_window_moved_or_resized(
     // repositioning the window. Since the OS won't emit real
     // shown/hidden events in this mode, update `DisplayState` based on
     // whether the window has been moved to the monitor's bottom corner.
-    if config.value.general.hide_method == HideMethod::PlaceInCorner {
+    if config.hide_method_for(&window) == HideMethod::PlaceInCorner {
       let is_in_corner = is_in_corner(
         &frame_position,
         &nearest_monitor.native_properties().working_area,
@@ -329,6 +349,15 @@ pub fn handle_window_moved_or_resized(
     }
 
     match window.state() {
+      WindowState::Tiling => {
+        // Applications can restore their own placement after startup or
+        // ShowWindow. Non-interactive native moves must not override the
+        // committed tiling rectangle. The sync task observes the actual
+        // bounds before deciding whether a setter is needed.
+        tracing::debug!(window_id = %window.id(), process = %window.native_properties().process_name,
+          actual = ?frame_position, "Reconcile application placement with tiling layout");
+        state.pending_sync.queue_container_to_redraw(window);
+      }
       WindowState::Fullscreen(_) => {
         // Window is no longer maximized/fullscreen and should be restored.
         tracing::info!("Restoring window from fullscreen: {window}");
@@ -420,27 +449,13 @@ fn update_drag_state(
     return Ok(());
   }
 
-  // Determine the drag operation if not already set.
-  let is_move = if let Some(operation) = active_drag.operation {
-    matches!(operation, ActiveDragOperation::Move)
-  } else {
-    let is_move = *frame_position != active_drag.initial_position
-      && frame_position.height() == active_drag.initial_position.height()
-      && frame_position.width() == active_drag.initial_position.width();
-
-    let operation = if is_move {
-      ActiveDragOperation::Move
-    } else {
-      ActiveDragOperation::Resize
-    };
-
-    window.set_active_drag(Some(ActiveDrag {
-      operation: Some(operation),
-      ..active_drag.clone()
-    }));
-
-    is_move
-  };
+  let operation = classify_drag(&active_drag, frame_position);
+  let is_move = operation == ActiveDragOperation::Move;
+  window.set_active_drag(Some(ActiveDrag {
+    operation: Some(operation),
+    previous_position: Some(frame_position.clone()),
+    ..active_drag.clone()
+  }));
 
   // Transition window to be floating while it's being dragged, but only
   // after it has been moved at least 10px from its initial position. The
@@ -513,6 +528,22 @@ fn update_drag_state(
 }
 
 /// Gets whether the window is in the corner of the monitor.
+fn classify_drag(drag: &ActiveDrag, frame: &Rect) -> ActiveDragOperation {
+  let previous = drag
+    .previous_position
+    .as_ref()
+    .unwrap_or(&drag.initial_position);
+  let translation = frame != previous
+    && frame.width() == previous.width()
+    && frame.height() == previous.height();
+  if drag.operation == Some(ActiveDragOperation::Move) || translation {
+    ActiveDragOperation::Move
+  } else {
+    ActiveDragOperation::Resize
+  }
+}
+
+/// Gets whether the window is in the corner of the monitor.
 fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
   // Visible portion of the window used when positioning windows in the
   // monitor's corner. See `platform_sync` for how hidden windows are
@@ -541,9 +572,29 @@ fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
 
 #[cfg(test)]
 mod tests {
+  use wm_common::{ActiveDrag, ActiveDragOperation};
   use wm_platform::Rect;
 
   use super::is_in_corner;
+
+  #[test]
+  fn resize_sample_does_not_permanently_classify_a_move() {
+    let restored = Rect::from_xy(0, 0, 800, 600);
+    let drag = ActiveDrag {
+      initial_position: Rect::from_xy(0, 0, 1200, 800),
+      previous_position: Some(restored),
+      operation: Some(ActiveDragOperation::Resize),
+      is_from_floating: false,
+    };
+    assert_eq!(
+      super::classify_drag(&drag, &Rect::from_xy(30, 20, 800, 600)),
+      ActiveDragOperation::Move
+    );
+    assert_eq!(
+      super::classify_drag(&drag, &Rect::from_xy(0, 0, 850, 600)),
+      ActiveDragOperation::Resize
+    );
+  }
 
   #[test]
   fn matches_corner_positions() {

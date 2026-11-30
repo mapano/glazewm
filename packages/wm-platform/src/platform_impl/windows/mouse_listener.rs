@@ -213,6 +213,17 @@ impl MouseListener {
       }
     };
 
+    if matches!(
+      event_kind,
+      MouseEventKind::LeftButtonDown | MouseEventKind::RightButtonDown
+    ) {
+      // SAFETY: GetMessageTime reads the current message timestamp.
+      let time = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetMessageTime()
+      };
+      super::focus_intent::click(time as u32);
+    }
+
     if !enabled_events.contains(&event_kind) {
       return Ok(());
     }

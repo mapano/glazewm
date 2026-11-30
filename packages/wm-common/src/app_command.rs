@@ -113,6 +113,12 @@ impl Verbosity {
 
 #[derive(Clone, Debug, Parser)]
 pub enum QueryCommand {
+  /// Native Windows games desktop isolation and return destination.
+  GameDesktop,
+  /// Layout persistence, locking and synchronization status.
+  LayoutStatus,
+  /// Recent committed layout operations and failures.
+  LayoutHistory,
   /// Outputs metadata about the application (e.g. version number).
   AppMetadata,
   /// Outputs the active binding modes.
@@ -155,6 +161,24 @@ pub enum SubscribableEvent {
 
 #[derive(Clone, Debug, Parser, PartialEq, Serialize)]
 pub enum InvokeCommand {
+  /// Switches between the games desktop and the last work desktop.
+  WmToggleGameDesktop,
+  WmApplyWindowRules,
+  WmLayoutUndo,
+  WmLayoutRedo,
+  WmLayoutSave,
+  WmLayoutRestore,
+  WmToggleLayoutLock,
+  Swap {
+    #[clap(
+      long,
+      required_unless_present = "container_id",
+      conflicts_with = "container_id"
+    )]
+    direction: Option<Direction>,
+    #[clap(long, required_unless_present = "direction")]
+    container_id: Option<Uuid>,
+  },
   AdjustBorders(InvokeAdjustBordersCommand),
   Close,
   Focus(InvokeFocusCommand),
@@ -431,4 +455,70 @@ pub struct InvokeUpdateWorkspaceConfig {
 
   #[clap(long)]
   pub keep_alive: Option<bool>,
+}
+#[cfg(test)]
+mod layout_command_tests {
+  use super::*;
+
+  #[test]
+  fn new_commands_and_queries_parse_without_starting_an_app() {
+    for name in [
+      "wm-apply-window-rules",
+      "wm-layout-undo",
+      "wm-layout-redo",
+      "wm-layout-save",
+      "wm-layout-restore",
+      "wm-toggle-layout-lock",
+    ] {
+      assert!(
+        AppCommand::try_parse_from(["glazewm", "command", name]).is_ok()
+      );
+    }
+    for name in ["layout-status", "layout-history"] {
+      assert!(
+        AppCommand::try_parse_from(["glazewm", "query", name]).is_ok()
+      );
+    }
+    assert!(AppCommand::try_parse_from([
+      "glazewm",
+      "command",
+      "--id",
+      "00000000-0000-0000-0000-000000000001",
+      "wm-apply-window-rules"
+    ])
+    .is_ok());
+  }
+
+  #[test]
+  fn swap_requires_exactly_one_target() {
+    assert!(
+      AppCommand::try_parse_from(["glazewm", "command", "swap"]).is_err()
+    );
+    assert!(AppCommand::try_parse_from([
+      "glazewm",
+      "command",
+      "swap",
+      "--direction",
+      "right"
+    ])
+    .is_ok());
+    assert!(AppCommand::try_parse_from([
+      "glazewm",
+      "command",
+      "swap",
+      "--container-id",
+      "00000000-0000-0000-0000-000000000001"
+    ])
+    .is_ok());
+    assert!(AppCommand::try_parse_from([
+      "glazewm",
+      "command",
+      "swap",
+      "--direction",
+      "right",
+      "--container-id",
+      "00000000-0000-0000-0000-000000000001"
+    ])
+    .is_err());
+  }
 }

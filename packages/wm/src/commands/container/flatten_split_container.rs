@@ -61,6 +61,7 @@ pub fn flatten_split_container(
 
   *split_container.borrow_parent_mut() = None;
   *split_container.borrow_children_mut() = VecDeque::new();
+  split_container.borrow_child_focus_order_mut().clear();
 
   Ok(())
 }

@@ -9,8 +9,8 @@ use crate::{
     set_focused_descendant, wrap_in_split_container,
   },
   models::{
-    DirectionContainer, Monitor, NonTilingWindow, SplitContainer,
-    TilingContainer, TilingWindow, WindowContainer,
+    Container, DirectionContainer, Monitor, NonTilingWindow,
+    SplitContainer, TilingContainer, TilingWindow, WindowContainer,
   },
   traits::{
     CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
@@ -41,6 +41,7 @@ pub fn move_window_in_direction(
           &non_tiling_window.into(),
           direction,
           state,
+          config,
         ),
         _ => Ok(()),
       }
@@ -94,6 +95,7 @@ fn move_tiling_window(
       &window_to_move.into(),
       direction,
       state,
+      config,
     );
   }
 
@@ -210,6 +212,7 @@ fn move_to_workspace_in_direction(
   window_to_move: &WindowContainer,
   direction: &Direction,
   state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<()> {
   let parent = window_to_move.parent().context("No parent.")?;
   let workspace = window_to_move.workspace().context("No workspace.")?;
@@ -220,6 +223,11 @@ fn move_to_workspace_in_direction(
     .and_then(|monitor| monitor.displayed_workspace());
 
   if let Some(target_workspace) = target_workspace {
+    anyhow::ensure!(
+      !target_workspace.is_layout_locked()
+        && !workspace.is_layout_locked(),
+      "Workspace layout is locked."
+    );
     // Since the window is crossing monitors, adjustments might need to be
     // made because of DPI.
     if monitor.has_dpi_difference(&target_workspace.clone().into())? {
@@ -250,12 +258,39 @@ fn move_to_workspace_in_direction(
     // tiling window on move.
     let focus_target = state.focus_target_after_removal(window_to_move);
 
-    move_container_within_tree(
-      &window_to_move.clone().into(),
-      &target_workspace.clone().into(),
-      target_index,
-      state,
-    )?;
+    if window_to_move.is_tiling_window()
+      && config.value.window_behavior.tiling_method
+        == wm_common::TilingMethod::Bsp
+    {
+      if let Some(sibling) = target_workspace
+        .descendant_focus_order()
+        .find(Container::is_tiling_window)
+      {
+        crate::commands::container::detach_container(
+          window_to_move.clone().into(),
+        )?;
+        super::attach_bsp_container(
+          &window_to_move.clone().into(),
+          &sibling.as_tiling_container()?,
+          &config.value.gaps,
+        )?;
+        set_focused_descendant(&window_to_move.clone().into(), None);
+      } else {
+        move_container_within_tree(
+          &window_to_move.clone().into(),
+          &target_workspace.clone().into(),
+          target_index,
+          state,
+        )?;
+      }
+    } else {
+      move_container_within_tree(
+        &window_to_move.clone().into(),
+        &target_workspace.clone().into(),
+        target_index,
+        state,
+      )?;
+    }
 
     if let Some(focus_target) = focus_target {
       set_focused_descendant(

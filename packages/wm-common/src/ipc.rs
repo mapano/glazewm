@@ -35,12 +35,15 @@ pub enum ClientResponseData {
   Windows(WindowsData),
   Workspaces(WorkspacesData),
   Paused(bool),
+  Layout(serde_json::Value),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppMetadataData {
   pub version: String,
+  #[serde(default)]
+  pub build_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -84,6 +87,9 @@ pub struct TilingDirectionData {
 #[serde(rename_all = "camelCase")]
 pub struct WindowsData {
   pub windows: Vec<ContainerDto>,
+  /// Event watermark of this coherent snapshot. Optional for older peers.
+  #[serde(default)]
+  pub event_sequence: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -95,6 +101,8 @@ pub struct WorkspacesData {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventSubscriptionMessage {
+  #[serde(default)]
+  pub sequence: u64,
   pub data: Option<WmEvent>,
   pub error: Option<String>,
   pub subscription_id: Uuid,

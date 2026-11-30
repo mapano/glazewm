@@ -70,6 +70,10 @@ impl Default for GapsConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct GeneralConfig {
+  /// Isolates fullscreen games on a native Windows desktop.
+  pub game_desktop: GameDesktopConfig,
+  /// Whether to retain layout snapshots for saving, undo and restoration.
+  pub remember_window_layout: bool,
   /// Config for automatically moving the cursor.
   pub cursor_jump: CursorJumpConfig,
 
@@ -97,6 +101,10 @@ pub struct GeneralConfig {
   #[serde(deserialize_with = "deserialize_hide_method")]
   pub hide_method: HideMethod,
 
+  /// Exact process names (without .exe) with a different hiding method.
+  pub hide_method_overrides:
+    std::collections::BTreeMap<String, HideMethod>,
+
   /// Affects which windows get shown in the native Windows taskbar.
   pub show_all_in_taskbar: bool,
 }
@@ -104,6 +112,8 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
   fn default() -> Self {
     GeneralConfig {
+      game_desktop: GameDesktopConfig::default(),
+      remember_window_layout: false,
       cursor_jump: CursorJumpConfig::default(),
       focus_follows_cursor: false,
       toggle_workspace_on_refocus: true,
@@ -122,7 +132,53 @@ impl Default for GeneralConfig {
         }
       },
       show_all_in_taskbar: false,
+      hide_method_overrides: Default::default(),
     }
+  }
+}
+
+impl GeneralConfig {
+  /// Selects an application's hiding method, preserving macOS semantics.
+  pub fn hide_method_for_process(&self, process: &str) -> HideMethod {
+    #[cfg(target_os = "macos")]
+    {
+      let _ = process;
+      HideMethod::PlaceInCorner
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+      self
+        .hide_method_overrides
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(process))
+        .map_or_else(
+          || self.hide_method.clone(),
+          |(_, method)| method.clone(),
+        )
+    }
+  }
+}
+
+/// Native Windows desktop used for fullscreen games only.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct GameDesktopConfig {
+  pub enabled: bool,
+  pub name: String,
+  /// Stable native desktop owned by GlazeWM, independent of current focus.
+  pub work_desktop: Option<String>,
+  /// Additional game installation roots, matched on directory boundaries.
+  pub game_directories: Vec<String>,
+  /// Explicit application names selected in the window assignment dialog.
+  pub game_processes: Vec<String>,
+  /// Hidden shell commands when entering/leaving the dedicated desktop.
+  pub enter_commands: Vec<String>,
+  pub leave_commands: Vec<String>,
+}
+
+impl Default for GameDesktopConfig {
+  fn default() -> Self {
+    Self { enabled: false, name: "Gry".into(), work_desktop: None, game_directories: Vec::new(), game_processes: Vec::new(), enter_commands: Vec::new(), leave_commands: Vec::new() }
   }
 }
 
@@ -131,6 +187,9 @@ impl Default for GeneralConfig {
 pub struct WorkspaceSwitchAnimationConfig {
   /// Whether workspace switch animation is enabled.
   pub enabled: bool,
+
+  /// Renderer used for workspace switch animation.
+  pub renderer: WorkspaceSwitchAnimationRenderer,
 
   /// Animation duration in milliseconds.
   pub duration_ms: u64,
@@ -143,10 +202,20 @@ impl Default for WorkspaceSwitchAnimationConfig {
   fn default() -> Self {
     Self {
       enabled: false,
+      renderer: WorkspaceSwitchAnimationRenderer::Gdi,
       duration_ms: 120,
       frame_interval_ms: 4,
     }
   }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSwitchAnimationRenderer {
+  Auto,
+  #[default]
+  Gdi,
+  Dcomp,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -195,6 +264,10 @@ pub struct KeybindingConfig {
 pub struct WindowBehaviorConfig {
   /// New windows are created in this state whenever possible.
   pub initial_state: InitialWindowState,
+
+  /// Workspace where windows that open in borderless fullscreen are
+  /// placed.
+  pub borderless_fullscreen_workspace: Option<String>,
 
   /// Method used when inserting new tiling windows into the layout tree.
   pub tiling_method: TilingMethod,
@@ -511,5 +584,48 @@ where
   #[cfg(not(target_os = "macos"))]
   {
     Ok(method)
+  }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod hide_method_tests {
+  use super::*;
+
+  #[test]
+  fn overrides_parse_with_defaults_and_reject_unknown_methods() {
+    let parsed: GeneralConfig =
+      serde_json::from_str(r#"{"hide_method_overrides":{"zen":"hide"}}"#)
+        .expect("Valid per-process configuration");
+    assert_eq!(parsed.hide_method_for_process("zen"), HideMethod::Hide);
+    assert_eq!(parsed.hide_method_for_process("brave"), HideMethod::Cloak);
+    assert!(serde_json::from_str::<GeneralConfig>(
+      r#"{"hide_method_overrides":{"zen":"invalid"}}"#,
+    )
+    .is_err());
+  }
+
+  #[test]
+  fn override_is_exact_case_insensitive_and_keeps_other_apps_unchanged() {
+    let mut config = GeneralConfig::default();
+    config
+      .hide_method_overrides
+      .insert("zen".into(), HideMethod::Hide);
+    assert_eq!(config.hide_method_for_process("ZEN"), HideMethod::Hide);
+    assert_eq!(
+      config.hide_method_for_process("zen-helper"),
+      HideMethod::Cloak
+    );
+    assert_eq!(config.hide_method_for_process("brave"), HideMethod::Cloak);
+    config.hide_method = HideMethod::PlaceInCorner;
+    assert_eq!(config.hide_method_for_process("zen"), HideMethod::Hide);
+    assert_eq!(
+      config.hide_method_for_process("brave"),
+      HideMethod::PlaceInCorner
+    );
+    config.hide_method_overrides.clear();
+    assert_eq!(
+      config.hide_method_for_process("zen"),
+      HideMethod::PlaceInCorner
+    );
   }
 }

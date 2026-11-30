@@ -19,6 +19,12 @@ impl Dispatcher {
 }
 
 impl NativeWindow {
+  /// Creates a distinct inert handle for pure tree tests (never call
+  /// native APIs).
+  #[cfg(target_os = "windows")]
+  pub fn mock_with_id(id: isize) -> Self {
+    platform_impl::NativeWindow::new(id).into()
+  }
   /// Creates a mock `NativeWindow` for use in tests.
   ///
   /// Calling any methods on the mock is undefined behavior and may panic.

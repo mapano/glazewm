@@ -3,12 +3,15 @@ use wm_common::{DisplayState, HideMethod};
 use wm_platform::NativeWindow;
 
 use crate::{
-  commands::window::manage_window, traits::WindowGetters,
-  user_config::UserConfig, wm_state::WmState,
+  commands::window::manage_window,
+  traits::{CommonGetters, WindowGetters},
+  user_config::UserConfig,
+  wm_state::WmState,
 };
 
 pub fn handle_window_shown(
   native_window: NativeWindow,
+  _is_cloak_event: bool,
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
@@ -16,9 +19,29 @@ pub fn handle_window_shown(
 
   if let Some(window) = found_window {
     info!("Window shown: {window}");
+    if window.app_hidden()
+      && !_is_cloak_event
+      && window.native().is_visible()?
+    {
+      window.set_app_hidden(false);
+      let target = window.prev_state().unwrap_or_else(|| window.state());
+      let restored = crate::commands::window::update_window_state(
+        window, target, state, config,
+      )?;
+      state.pending_sync.queue_container_to_redraw(restored);
+      return Ok(());
+    }
+    if !window.workspace().is_some_and(|w| w.is_displayed()) {
+      state.pending_sync.queue_container_to_redraw(window);
+      return Ok(());
+    }
+    if window.native().is_visible().ok() != Some(true) {
+      state.pending_sync.queue_container_to_redraw(window);
+      return Ok(());
+    }
 
     // Update display state if window is already managed.
-    if config.value.general.hide_method != HideMethod::PlaceInCorner
+    if config.hide_method_for(&window) != HideMethod::PlaceInCorner
       && window.display_state() == DisplayState::Showing
     {
       window.set_display_state(DisplayState::Shown);

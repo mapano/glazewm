@@ -185,6 +185,13 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn has_owner_window(&self) -> bool;
 
+  /// Gets the owner window, if one exists.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn owner_window(&self) -> Option<NativeWindow>;
+
   /// Whether the window has the given window style flag(s) set.
   ///
   /// # Platform-specific
@@ -351,6 +358,10 @@ impl NativeWindowWindowsExt for NativeWindow {
     self.inner.has_owner_window()
   }
 
+  fn owner_window(&self) -> Option<NativeWindow> {
+    self.inner.owner_window().map(Into::into)
+  }
+
   fn has_window_style(&self, style: WINDOW_STYLE) -> bool {
     self.inner.has_window_style(style)
   }
@@ -436,6 +447,18 @@ pub struct NativeWindow {
 }
 
 impl NativeWindow {
+  /// Identifies a running process incarnation, if supported by the
+  /// platform.
+  pub fn process_identity(&self) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+      self.inner.process_identity().ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+      None
+    }
+  }
   /// Gets the unique identifier for this window.
   #[must_use]
   pub fn id(&self) -> WindowId {

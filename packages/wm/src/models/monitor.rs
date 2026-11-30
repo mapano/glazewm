@@ -21,6 +21,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Monitor(Rc<RefCell<MonitorInner>>);
 
+#[derive(Clone)]
 struct MonitorInner {
   id: Uuid,
   parent: Option<Container>,
@@ -31,6 +32,15 @@ struct MonitorInner {
 }
 
 impl Monitor {
+  /// Captures independent field values for restoring a failed transaction.
+  pub(crate) fn checkpoint(&self) -> Box<dyn Fn()> {
+    let target = self.clone();
+    let saved = self.0.borrow().clone();
+    Box::new(move || {
+      *target.0.borrow_mut() = saved.clone();
+    })
+  }
+
   pub fn new(
     native_display: Display,
     native_properties: NativeMonitorProperties,

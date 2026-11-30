@@ -15,8 +15,25 @@ use crate::{
 const SAMPLE_CONFIG: &str =
   include_str!("../../../resources/assets/sample-config.yaml");
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UserConfig {
+  data: crate::shared::Shared<UserConfigData>,
+}
+
+impl std::ops::Deref for UserConfig {
+  type Target = UserConfigData;
+  fn deref(&self) -> &Self::Target {
+    &self.data
+  }
+}
+impl std::ops::DerefMut for UserConfig {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.data
+  }
+}
+
+#[derive(Clone, Debug)]
+pub struct UserConfigData {
   /// Path to the user config file.
   pub path: PathBuf,
 
@@ -32,6 +49,30 @@ pub struct UserConfig {
 }
 
 impl UserConfig {
+  /// Resolves a per-process hiding override for a managed window.
+  pub fn hide_method_for(
+    &self,
+    window: &WindowContainer,
+  ) -> wm_common::HideMethod {
+    self
+      .value
+      .general
+      .hide_method_for_process(&window.native_properties().process_name)
+  }
+  /// Constructs a test configuration without reading or creating any
+  /// files.
+  #[cfg(test)]
+  pub fn for_tests(value: ParsedConfig) -> Self {
+    Self {
+      data: UserConfigData {
+        path: PathBuf::from("layout-test.yaml"),
+        value_str: String::new(),
+        window_rules_by_event: Self::window_rules_by_event(&value),
+        value,
+      }
+      .into(),
+    }
+  }
   /// Creates an instance of `UserConfig`. Reads and validates the user
   /// config from the given path.
   ///
@@ -50,10 +91,13 @@ impl UserConfig {
     let window_rules_by_event = Self::window_rules_by_event(&config_value);
 
     Ok(Self {
-      path: config_path,
-      value: config_value,
-      value_str: config_str,
-      window_rules_by_event,
+      data: UserConfigData {
+        path: config_path,
+        value: config_value,
+        value_str: config_str,
+        window_rules_by_event,
+      }
+      .into(),
     })
   }
 
@@ -72,9 +116,129 @@ impl UserConfig {
 
     // TODO: Improve error formatting of serde_yaml errors. Something
     // similar to https://github.com/AlexanderThaller/format_serde_error
-    let config_value = serde_yaml::from_str(&config_str)?;
+    let config_value: ParsedConfig = serde_yaml::from_str(&config_str)?;
+    Self::validate_value(&config_value)?;
+    let supplied: serde_yaml::Value = serde_yaml::from_str(&config_str)?;
+    let known = serde_yaml::to_value(&config_value)?;
+    Self::warn_unknown_fields(&supplied, &known, "");
 
     Ok((config_value, config_str))
+  }
+
+  /// Validates references before atomically replacing the active
+  /// configuration.
+  fn validate_value(value: &ParsedConfig) -> anyhow::Result<()> {
+    if let Some(id) = &value.general.game_desktop.work_desktop {
+      uuid::Uuid::parse_str(id).context("Invalid game_desktop.work_desktop GUID.")?;
+    }
+    anyhow::ensure!(!value.general.game_desktop.enabled || !value.general.game_desktop.name.trim().is_empty(), "Game desktop name must not be empty.");
+    let mut names = std::collections::HashSet::new();
+    anyhow::ensure!(
+      !value.workspaces.is_empty(),
+      "At least one workspace must be configured."
+    );
+    for workspace in &value.workspaces {
+      anyhow::ensure!(
+        !workspace.name.trim().is_empty() && names.insert(&workspace.name),
+        "Workspace names must be nonempty and unique."
+      );
+    }
+    for rule in &value.window_rules {
+      for command in &rule.commands {
+        if let InvokeCommand::Move(args) = command {
+          if let Some(name) = &args.workspace {
+            anyhow::ensure!(
+              names.contains(name),
+              "Window rule references unknown workspace {name}."
+            );
+          }
+        }
+      }
+      for matcher in &rule.match_window {
+        for field in [
+          &matcher.window_process,
+          &matcher.window_class,
+          &matcher.window_title,
+        ]
+        .into_iter()
+        .flatten()
+        {
+          match field {
+            MatchType::Regex { regex }
+            | MatchType::NotRegex { not_regex: regex } => {
+              regex::Regex::new(regex)
+                .context("Invalid window rule regex.")?;
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    for (index, rule) in value.window_rules.iter().enumerate() {
+      for other in &value.window_rules[index + 1..] {
+        if rule.match_window == other.match_window
+          && rule.commands != other.commands
+        {
+          tracing::warn!("Multiple different rules have the same matcher; they execute in configuration order.");
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Warns about unknown mapping fields while preserving forward
+  /// compatibility.
+  fn warn_unknown_fields(
+    supplied: &serde_yaml::Value,
+    known: &serde_yaml::Value,
+    path: &str,
+  ) {
+    // Process names are user-defined dictionary keys, not config fields.
+    if path == "general.hide_method_overrides." {
+      return;
+    }
+    fn snake(value: &str) -> String {
+      value
+        .chars()
+        .flat_map(|c| {
+          if c.is_uppercase() {
+            vec!['_', c.to_ascii_lowercase()]
+          } else {
+            vec![c]
+          }
+        })
+        .collect()
+    }
+    match (supplied, known) {
+      (
+        serde_yaml::Value::Mapping(input),
+        serde_yaml::Value::Mapping(schema),
+      ) => {
+        for (key, value) in input {
+          let Some(key) = key.as_str() else { continue };
+          let nested = format!("{path}{key}.");
+          if let Some((_, expected)) = schema
+            .iter()
+            .find(|(k, _)| k.as_str().is_some_and(|k| snake(k) == key))
+          {
+            Self::warn_unknown_fields(value, expected, &nested);
+          } else {
+            tracing::warn!("Unknown configuration field: {path}{key}");
+          }
+        }
+      }
+      (
+        serde_yaml::Value::Sequence(input),
+        serde_yaml::Value::Sequence(schema),
+      ) => {
+        for (index, value) in input.iter().enumerate() {
+          if let Some(expected) = schema.get(index) {
+            Self::warn_unknown_fields(value, expected, path);
+          }
+        }
+      }
+      _ => {}
+    }
   }
 
   /// Initializes a new config file from the sample config resource.
@@ -269,6 +433,25 @@ impl UserConfig {
       })
   }
 
+  /// Recognizes exclusion before creating or altering a native window.
+  /// Manage rules terminate at `ignore`, so later rules cannot undo it.
+  pub fn ignores_on_manage(
+    &self,
+    native_properties: &NativeWindowProperties,
+  ) -> bool {
+    self
+      .window_rules_by_event
+      .get(&WindowRuleEvent::Manage)
+      .is_some_and(|rules| {
+        rules.iter().any(|rule| {
+          rule.commands.contains(&InvokeCommand::Ignore)
+            && rule.match_window.iter().any(|matcher| {
+              Self::matches_window_config(native_properties, matcher)
+            })
+        })
+      })
+  }
+
   fn matches_window_config(
     native_properties: &NativeWindowProperties,
     match_config: &WindowMatchConfig,
@@ -391,12 +574,20 @@ impl UserConfig {
     binding_modes: &[wm_common::BindingModeConfig],
     is_paused: bool,
   ) -> impl Iterator<Item = KeybindingConfig> {
-    let source_configs = if let Some(first_mode) = binding_modes.first() {
-      &first_mode.keybindings
-    } else {
-      &self.value.keybindings
+    let mut source_configs =
+      if let Some(first_mode) = binding_modes.first() {
+        &first_mode.keybindings
+      } else {
+        &self.value.keybindings
+      }
+      .clone();
+    // The global escape hatch remains available inside every binding mode.
+    for binding in &self.value.keybindings {
+      if binding.commands.contains(&InvokeCommand::WmTogglePause) {
+        source_configs.retain(|b| b.bindings != binding.bindings);
+        source_configs.push(binding.clone());
+      }
     }
-    .clone();
 
     source_configs.into_iter().filter(move |kb| {
       if is_paused {

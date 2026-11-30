@@ -23,8 +23,15 @@ pub fn move_window_to_workspace(
   let current_monitor =
     current_workspace.monitor().context("No monitor.")?;
 
-  let (target_workspace_name, target_workspace) =
-    state.workspace_by_target(&current_workspace, target, config)?;
+  let (target_workspace_name, target_workspace) = if matches!(
+    &target, WorkspaceTarget::Name(name)
+      if *name == current_workspace.config().name
+        && !config.value.general.toggle_workspace_on_refocus
+  ) {
+    (Some(current_workspace.config().name), Some(current_workspace.clone()))
+  } else {
+    state.workspace_by_target(&current_workspace, target, config)?
+  };
 
   // Retrieve or activate the target workspace by its name.
   let target_workspace = match target_workspace {
@@ -41,10 +48,26 @@ pub fn move_window_to_workspace(
 
   if let Some(target_workspace) = target_workspace {
     if target_workspace.id() == current_workspace.id() {
+      // A user can repeat an assignment because the application restored
+      // stale native bounds while already belonging to this workspace.
+      // Reapply the current layout instead of treating the request as a
+      // complete no-op, including an exhausted geometry request.
+      state.layout_memory.sync_tasks.cancel(window.id(), crate::sync_tasks::Operation::Geometry);
+      state.pending_sync.queue_container_to_redraw(current_workspace);
       return Ok(());
     }
+    anyhow::ensure!(
+      !window.is_tiling_window()
+        || (!target_workspace.is_layout_locked()
+          && !current_workspace.is_layout_locked()),
+      "Workspace layout is locked."
+    );
 
     info!(
+      window_id = %window.id(),
+      process = %window.native_properties().process_name,
+      from = %current_workspace.config().name,
+      state = ?window.state(),
       "Moving window to workspace: '{}'.",
       target_workspace.config().name
     );
@@ -91,12 +114,23 @@ pub fn move_window_to_workspace(
     match (window.is_tiling_window(), insertion_sibling.is_some()) {
       (true, true) => {
         if let Some(insertion_sibling) = insertion_sibling {
-          move_container_within_tree(
-            &window.clone().into(),
-            &insertion_sibling.clone().parent().context("No parent.")?,
-            insertion_sibling.index() + 1,
-            state,
-          )?;
+          if config.value.window_behavior.tiling_method
+            == wm_common::TilingMethod::Bsp
+          {
+            super::manage_window::move_bsp_container(
+              &window.clone().into(),
+              &insertion_sibling.as_tiling_container()?,
+              &config.value.gaps,
+              state,
+            )?;
+          } else {
+            move_container_within_tree(
+              &window.clone().into(),
+              &insertion_sibling.clone().parent().context("No parent.")?,
+              insertion_sibling.index() + 1,
+              state,
+            )?;
+          }
         }
       }
       _ => {

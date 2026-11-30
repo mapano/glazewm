@@ -121,6 +121,7 @@ impl NativeWindowProperties {
   ) -> Self {
     Self {
       title,
+      process_identity: None,
       process_name,
       frame,
       is_minimized,
@@ -257,4 +258,12 @@ impl Workspace {
 
     workspace
   }
+}
+/// Value-only platform backend for command/transaction tests. A configured
+/// failure leaves pending work intact so recovery can be exercised safely.
+#[derive(Default)]
+pub struct TestPlatformSync {
+  pub attempts: usize,
+  pub failure: Option<String>,
+  pub last_layout: Option<crate::layout_memory::LayoutSnapshot>,
 }

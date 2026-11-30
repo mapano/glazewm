@@ -35,30 +35,50 @@ pub fn handle_display_settings_changed(
     }));
 
   let mut pending_monitors = state.monitors();
-  let mut unmatched_displays = Vec::new();
+  let mut unmatched_displays = displays;
 
   // Match each display to an existing monitor and update it.
-  for (display, properties) in displays {
-    match find_matching_monitor(&pending_monitors, &properties) {
-      Some((monitor, index)) => {
-        update_monitor(monitor, &display, properties, state)?;
-        pending_monitors.remove(index);
+  for strength in 0..3 {
+    let mut remaining = Vec::new();
+    #[cfg(target_os = "windows")]
+    let hardware_counts = unmatched_displays
+      .iter()
+      .filter_map(|(_, properties)| properties.hardware_id.clone())
+      .fold(
+        std::collections::HashMap::<String, usize>::new(),
+        |mut counts, id| {
+          *counts.entry(id).or_default() += 1;
+          counts
+        },
+      );
+    for (display, properties) in unmatched_displays {
+      #[cfg(target_os = "windows")]
+      if strength == 2
+        && properties.hardware_id.as_ref().is_some_and(|id| {
+          hardware_counts.get(id).copied().unwrap_or(0) != 1
+        })
+      {
+        remaining.push((display, properties));
+        continue;
       }
-      None => unmatched_displays.push((display, properties)),
+      match find_matching_monitor(&pending_monitors, &properties, strength)
+      {
+        Some((monitor, index)) => {
+          update_monitor(monitor, &display, properties, state)?;
+          pending_monitors.remove(index);
+        }
+        None => remaining.push((display, properties)),
+      }
     }
+    unmatched_displays = remaining;
   }
 
   let mut new_monitors: Vec<Monitor> = Vec::new();
 
   // Pair unmatched displays with unmatched monitors, or add new ones.
   for (display, properties) in unmatched_displays {
-    if pending_monitors.is_empty() {
-      let monitor = add_monitor(display, properties, state)?;
-      new_monitors.push(monitor);
-    } else {
-      let monitor = pending_monitors.remove(0);
-      update_monitor(&monitor, &display, properties, state)?;
-    }
+    let monitor = add_monitor(display, properties, state)?;
+    new_monitors.push(monitor);
   }
 
   // Remove monitors that no longer have a corresponding display and move
@@ -78,6 +98,25 @@ pub fn handle_display_settings_changed(
   sort_monitors(&state.root_container)?;
 
   for new_monitor in new_monitors {
+    let home = new_monitor.native_properties().stable_key();
+    let returning = state
+      .layout_memory
+      .monitor_homes
+      .iter()
+      .filter(|(_, key)| **key == home)
+      .map(|(name, _)| name.clone())
+      .collect::<Vec<_>>();
+    for name in returning {
+      if let Some(workspace) = state.workspace_by_name(&name) {
+        crate::commands::monitor::move_workspace_to_monitor(
+          &workspace,
+          &new_monitor,
+          state,
+          config,
+        )?;
+        state.layout_memory.monitor_homes.remove(&name);
+      }
+    }
     move_bounded_workspaces_to_new_monitor(&new_monitor, state, config)?;
   }
 
@@ -128,6 +167,7 @@ pub fn handle_display_settings_changed(
 fn find_matching_monitor<'a>(
   monitors: &'a [Monitor],
   properties: &NativeMonitorProperties,
+  strength: u8,
 ) -> Option<(&'a Monitor, usize)> {
   monitors.iter().enumerate().find_map(|(index, monitor)| {
     let existing = monitor.native_properties();
@@ -135,7 +175,7 @@ fn find_matching_monitor<'a>(
     let is_match = {
       #[cfg(target_os = "macos")]
       {
-        existing.device_uuid == properties.device_uuid
+        strength == 0 && existing.device_uuid == properties.device_uuid
       }
 
       // On Windows, match the monitor by:
@@ -148,23 +188,32 @@ fn find_matching_monitor<'a>(
       // match against that last.
       #[cfg(target_os = "windows")]
       {
-        existing.handle == properties.handle
-          || existing.device_path.as_deref().is_some_and(|device_path| {
-            properties.device_path.as_deref() == Some(device_path)
-          })
-          || existing.hardware_id.as_deref().is_some_and(|hardware_id| {
-            let is_unique = monitors
-              .iter()
-              .filter(|other_monitor| {
-                other_monitor.native_properties().hardware_id.as_deref()
-                  == Some(hardware_id)
-              })
-              .count()
-              == 1;
+        (strength == 1 && existing.handle == properties.handle)
+          || (strength == 0
+            && existing.device_path.as_deref().is_some_and(
+              |device_path| {
+                properties.device_path.as_deref() == Some(device_path)
+              },
+            ))
+          || (strength == 2
+            && existing.hardware_id.as_deref().is_some_and(
+              |hardware_id| {
+                let is_unique = monitors
+                  .iter()
+                  .filter(|other_monitor| {
+                    other_monitor
+                      .native_properties()
+                      .hardware_id
+                      .as_deref()
+                      == Some(hardware_id)
+                  })
+                  .count()
+                  == 1;
 
-            is_unique
-              && properties.hardware_id.as_deref() == Some(hardware_id)
-          })
+                is_unique
+                  && properties.hardware_id.as_deref() == Some(hardware_id)
+              },
+            ))
       }
     };
 

@@ -34,6 +34,11 @@ pub fn remove_monitor(
     });
 
   for workspace in workspaces_to_move {
+    state
+      .layout_memory
+      .monitor_homes
+      .entry(workspace.config().name)
+      .or_insert_with(|| monitor.native_properties().stable_key());
     // Move workspace to target monitor.
     move_container_within_tree(
       &workspace.clone().into(),

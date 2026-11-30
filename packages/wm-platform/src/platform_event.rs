@@ -1,4 +1,26 @@
 use super::NativeWindow;
+
+/// Evidence captured at the native event boundary, before queueing.
+#[derive(Clone, Copy, Debug)]
+pub struct FocusEvidence {
+  pub occurred_at: std::time::Instant,
+  pub user_activation: bool,
+}
+
+impl WindowEventNotification {
+  /// Platforms without input provenance retain their existing focus
+  /// policy.
+  pub fn focus_evidence(&self) -> Option<FocusEvidence> {
+    #[cfg(target_os = "windows")]
+    {
+      self.0.as_ref().map(|notification| notification.focus)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+      None
+    }
+  }
+}
 use crate::{
   platform_impl::WindowEventNotificationInner, Keybinding, MouseEventKind,
   Point, WindowId,
@@ -23,6 +45,9 @@ pub enum WindowEvent {
   /// Window was hidden.
   Hidden {
     window: NativeWindow,
+    /// Whether this event came from a Windows DWM cloak operation rather
+    /// than a regular window hide operation. Always `false` elsewhere.
+    is_cloak_event: bool,
     notification: WindowEventNotification,
   },
 
@@ -61,6 +86,10 @@ pub enum WindowEvent {
   /// Window became visible.
   Shown {
     window: NativeWindow,
+    /// Whether this event came from a Windows DWM uncloak operation
+    /// rather than a regular window show operation. Always `false`
+    /// elsewhere.
+    is_cloak_event: bool,
     notification: WindowEventNotification,
   },
 

@@ -139,7 +139,14 @@ pub trait CommonGetters {
       while let Some(current) = stack.pop() {
         // Get containers that have no children. Descendant also cannot be
         // the container itself.
-        if current.id() != self.id() && !current.has_children() {
+        let only_reservations = current.is_workspace()
+          && !current
+            .descendants()
+            .any(|c| c.is_tiling_window() || c.is_non_tiling_window());
+        if current.id() != self.id()
+          && ((!current.has_children() && !current.is_split())
+            || only_reservations)
+        {
           return Some(current);
         }
 

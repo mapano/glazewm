@@ -18,6 +18,13 @@ pub fn attach_container(
     bail!("Cannot attach an already attached container.");
   }
 
+  anyhow::ensure!(
+    !target_parent
+      .self_and_ancestors()
+      .any(|c| c.id() == child.id()),
+    "Cannot attach a container to itself or its descendant."
+  );
+
   if let Some(target_index) = target_index {
     // Ensure target index is within the bounds of the parent's children.
     let target_index = target_index.clamp(0, target_parent.child_count());

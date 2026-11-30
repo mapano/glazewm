@@ -30,6 +30,7 @@ use crate::{
 #[derive(Clone)]
 pub struct TilingWindow(Rc<RefCell<TilingWindowInner>>);
 
+#[derive(Clone)]
 struct TilingWindowInner {
   id: Uuid,
   parent: Option<Container>,
@@ -41,6 +42,7 @@ struct TilingWindowInner {
   state: WindowState,
   prev_state: Option<WindowState>,
   display_state: DisplayState,
+  app_hidden: bool,
   border_delta: RectDelta,
   has_pending_dpi_adjustment: bool,
   floating_placement: Rect,
@@ -51,6 +53,15 @@ struct TilingWindowInner {
 }
 
 impl TilingWindow {
+  /// Captures independent field values for restoring a failed transaction.
+  pub(crate) fn checkpoint(&self) -> Box<dyn Fn()> {
+    let target = self.clone();
+    let saved = self.0.borrow().clone();
+    Box::new(move || {
+      *target.0.borrow_mut() = saved.clone();
+    })
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub fn new(
     id: Option<Uuid>,
@@ -75,6 +86,7 @@ impl TilingWindow {
       state: WindowState::Tiling,
       prev_state,
       display_state: DisplayState::Shown,
+      app_hidden: false,
       border_delta,
       has_pending_dpi_adjustment: false,
       floating_placement,
@@ -92,7 +104,7 @@ impl TilingWindow {
     state: WindowState,
     insertion_target: Option<InsertionTarget>,
   ) -> NonTilingWindow {
-    NonTilingWindow::new(
+    let converted = NonTilingWindow::new(
       Some(self.id()),
       self.native().clone(),
       self.native_properties().clone(),
@@ -104,7 +116,12 @@ impl TilingWindow {
       self.has_custom_floating_placement(),
       self.done_window_rules(),
       self.active_drag(),
-    )
+    );
+    converted.set_display_state(self.display_state());
+    converted
+      .set_has_pending_dpi_adjustment(self.has_pending_dpi_adjustment());
+    converted.set_app_hidden(self.app_hidden());
+    converted
   }
 
   pub fn to_dto(&self) -> anyhow::Result<ContainerDto> {

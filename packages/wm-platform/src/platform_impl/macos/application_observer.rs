@@ -122,6 +122,7 @@ impl ApplicationObserver {
       if !is_startup {
         if let Err(err) = events_tx.send(WindowEvent::Shown {
           window: window.clone(),
+          is_cloak_event: false,
           notification: crate::WindowEventNotification(None),
         }) {
           tracing::warn!(
@@ -215,6 +216,7 @@ impl ApplicationObserver {
     for window in self.app_windows.lock().unwrap().iter() {
       if let Err(err) = self.events_tx.send(WindowEvent::Hidden {
         window: window.clone(),
+        is_cloak_event: false,
         notification: crate::WindowEventNotification(None),
       }) {
         tracing::warn!(
@@ -230,6 +232,7 @@ impl ApplicationObserver {
     for window in self.app_windows.lock().unwrap().iter() {
       if let Err(err) = self.events_tx.send(WindowEvent::Shown {
         window: window.clone(),
+        is_cloak_event: false,
         notification: crate::WindowEventNotification(None),
       }) {
         tracing::warn!(
@@ -322,6 +325,7 @@ impl ApplicationObserver {
 
       if let Err(err) = context.events_tx.send(WindowEvent::Shown {
         window: window.clone(),
+        is_cloak_event: false,
         notification: crate::WindowEventNotification(Some(
           notification.clone(),
         )),

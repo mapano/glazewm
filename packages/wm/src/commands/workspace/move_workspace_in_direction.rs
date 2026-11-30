@@ -22,6 +22,10 @@ pub fn move_workspace_in_direction(
     state.monitor_in_direction(&origin_monitor, direction)?;
 
   if let Some(target_monitor) = target_monitor {
+    state
+      .layout_memory
+      .monitor_homes
+      .remove(&workspace.config().name);
     // Get currently displayed workspace on the target monitor.
     let displayed_workspace = target_monitor
       .displayed_workspace()

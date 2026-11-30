@@ -25,6 +25,7 @@ thread_local! {
   /// The hook callback is called for every keyboard event and returns
   /// `true` if the event should be intercepted.
   static HOOK: Cell<Option<HookCallback>> = Cell::default();
+  static SWITCHER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A key event received from the keyboard hook.
@@ -75,7 +76,9 @@ impl KeyEvent {
   /// Gets whether the specified key is currently down using the raw key
   /// code.
   fn is_key_down_raw(key: u16) -> bool {
-    unsafe { (GetKeyState(key.into()) & 0x80) == 0x80 }
+    // SAFETY: GetKeyState only reads the thread's keyboard state. The
+    // sign bit of its SHORT result denotes a pressed key.
+    unsafe { GetKeyState(key.into()) < 0 }
   }
 }
 
@@ -176,6 +179,11 @@ impl KeyboardHook {
       key_code,
       is_keypress,
     };
+    let navigation = is_keypress
+      && ((matches!(input.vkCode, 0x09 | 0x1b)
+        && key_event.is_key_down(Key::Alt))
+        || ((0x30..=0x39).contains(&input.vkCode)
+          && key_event.is_key_down(Key::Win)));
 
     let should_intercept = HOOK.with(|state| {
       if let Some(callback) = state.take() {
@@ -189,6 +197,21 @@ impl KeyboardHook {
 
     if should_intercept {
       return LRESULT(1);
+    }
+
+    // Exclude injected input, including automation; only shell gestures
+    // that were not consumed by a WM binding authorize external focus.
+    if input.flags.0 & 0x10 == 0 {
+      if navigation {
+        SWITCHER.with(|armed| armed.set(true));
+        super::focus_intent::navigation(input.time);
+      } else if !is_keypress
+        && matches!(input.vkCode, 0xa4 | 0xa5 | 0x5b | 0x5c)
+      {
+        if SWITCHER.with(|armed| armed.replace(false)) {
+          super::focus_intent::navigation(input.time);
+        }
+      }
     }
 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }

@@ -6,7 +6,7 @@ use super::sort_workspaces;
 use crate::{
   commands::container::attach_container,
   models::{Monitor, Workspace},
-  traits::{CommonGetters, PositionGetters},
+  traits::{CommonGetters, PositionGetters, TilingDirectionGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -62,6 +62,8 @@ pub fn activate_workspace(
     config.value.gaps.clone(),
     tiling_direction,
   );
+  workspace
+    .set_tiling_method(config.value.window_behavior.tiling_method.clone());
 
   // Attach the created workspace to the specified monitor.
   attach_container(
@@ -71,6 +73,16 @@ pub fn activate_workspace(
   )?;
 
   sort_workspaces(&target_monitor, config)?;
+
+  if let Some(remembered) =
+    state.layout_memory.inactive.remove(&workspace_config.name)
+  {
+    workspace.set_tiling_direction(remembered.direction.clone());
+    workspace.set_layout_locked(remembered.locked)?;
+    if remembered.locked {
+      workspace.set_locked_layout_template(remembered);
+    }
+  }
 
   info!("Activating workspace: {workspace}");
 

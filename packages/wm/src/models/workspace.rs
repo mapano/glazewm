@@ -7,7 +7,8 @@ use std::{
 use anyhow::Context;
 use uuid::Uuid;
 use wm_common::{
-  ContainerDto, GapsConfig, TilingDirection, WorkspaceConfig, WorkspaceDto,
+  ContainerDto, GapsConfig, TilingDirection, TilingMethod,
+  WorkspaceConfig, WorkspaceDto,
 };
 use wm_platform::{Rect, RectDelta};
 
@@ -23,7 +24,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Workspace(Rc<RefCell<WorkspaceInner>>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct WorkspaceInner {
   id: Uuid,
   parent: Option<Container>,
@@ -32,9 +33,23 @@ struct WorkspaceInner {
   config: WorkspaceConfig,
   gaps_config: GapsConfig,
   tiling_direction: TilingDirection,
+  tiling_method: TilingMethod,
+  next_split_directions: std::collections::HashMap<Uuid, TilingDirection>,
+  locked_rects: Option<std::collections::HashMap<Uuid, Rect>>,
+  locked_bounds: Option<Rect>,
+  locked_layout: Option<crate::layout_memory::WorkspaceLayout>,
 }
 
 impl Workspace {
+  /// Captures independent field values for restoring a failed transaction.
+  pub(crate) fn checkpoint(&self) -> Box<dyn Fn()> {
+    let target = self.clone();
+    let saved = self.0.borrow().clone();
+    Box::new(move || {
+      *target.0.borrow_mut() = saved.clone();
+    })
+  }
+
   pub fn new(
     config: WorkspaceConfig,
     gaps_config: GapsConfig,
@@ -48,9 +63,136 @@ impl Workspace {
       config,
       gaps_config,
       tiling_direction,
+      tiling_method: TilingMethod::SplitTree,
+      next_split_directions: std::collections::HashMap::new(),
+      locked_rects: None,
+      locked_bounds: None,
+      locked_layout: None,
     };
 
     Self(Rc::new(RefCell::new(workspace)))
+  }
+
+  /// Underlying config for the workspace.
+  pub fn is_layout_locked(&self) -> bool {
+    self.0.borrow().locked_rects.is_some()
+  }
+
+  /// Returns fixed geometry while this workspace is locked.
+  pub fn locked_rect(&self, id: Uuid) -> Option<Rect> {
+    let inner = self.0.borrow();
+    let rect = inner.locked_rects.as_ref()?.get(&id)?.clone();
+    let source = inner.locked_bounds.as_ref()?;
+    let target = self.monitor()?.native_properties().working_area;
+    if *source == target || source.width() <= 0 || source.height() <= 0 {
+      return Some(rect);
+    }
+    let x = |value: i32| {
+      target.x()
+        + ((f64::from(value - source.x()) * f64::from(target.width())
+          / f64::from(source.width()))
+        .round() as i32)
+    };
+    let y = |value: i32| {
+      target.y()
+        + ((f64::from(value - source.y()) * f64::from(target.height())
+          / f64::from(source.height()))
+        .round() as i32)
+    };
+    Some(Rect::from_xy(
+      x(rect.x()),
+      y(rect.y()),
+      x(rect.right) - x(rect.x()),
+      y(rect.bottom) - y(rect.y()),
+    ))
+  }
+
+  /// Freezes current tiling geometry or releases it in one operation.
+  pub fn set_layout_locked(&self, locked: bool) -> anyhow::Result<()> {
+    if locked == self.is_layout_locked() {
+      return Ok(());
+    }
+    let template =
+      locked.then(|| crate::layout_memory::WorkspaceLayout::capture(self));
+    let rects = if locked {
+      Some(
+        self
+          .descendants()
+          .filter(|c| c.is_split() || c.is_tiling_window())
+          .map(|c| Ok((c.id(), c.to_rect()?)))
+          .collect::<anyhow::Result<std::collections::HashMap<_, _>>>()?,
+      )
+    } else {
+      None
+    };
+    self.0.borrow_mut().locked_rects = rects;
+    self.0.borrow_mut().locked_bounds = if locked {
+      self.monitor().map(|m| m.native_properties().working_area)
+    } else {
+      None
+    };
+    self.0.borrow_mut().locked_layout = template;
+    if !locked {
+      let reservations = self
+        .descendants()
+        .filter(|c| c.is_split() && !c.has_children())
+        .collect::<Vec<_>>();
+      for reservation in reservations {
+        crate::commands::container::detach_container(reservation)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Original slots remain available after a locked window closes.
+  pub fn locked_layout(
+    &self,
+  ) -> Option<crate::layout_memory::WorkspaceLayout> {
+    self.0.borrow().locked_layout.clone().map(|mut layout| {
+      layout.locked = true;
+      layout
+    })
+  }
+
+  /// Keeps original window identities for reserved slots across
+  /// restoration.
+  pub fn set_locked_layout_template(
+    &self,
+    layout: crate::layout_memory::WorkspaceLayout,
+  ) {
+    self.0.borrow_mut().locked_layout = Some(layout);
+  }
+
+  /// Underlying config for the workspace.
+  pub fn tiling_method(&self) -> TilingMethod {
+    self.0.borrow().tiling_method.clone()
+  }
+
+  /// Updates the insertion and simplification policy.
+  pub fn set_tiling_method(&self, method: TilingMethod) {
+    self.0.borrow_mut().tiling_method = method;
+  }
+
+  /// Returns the unconsumed direction override for an insertion anchor.
+  pub fn next_split_direction(
+    &self,
+    anchor: Uuid,
+  ) -> Option<TilingDirection> {
+    self.0.borrow().next_split_directions.get(&anchor).cloned()
+  }
+
+  /// Sets or consumes a one-shot override after a successful insertion.
+  pub fn set_next_split_direction(
+    &self,
+    anchor: Uuid,
+    direction: Option<TilingDirection>,
+  ) {
+    let mut inner = self.0.borrow_mut();
+    if let Some(direction) = direction {
+      inner.next_split_directions.insert(anchor, direction);
+    } else {
+      inner.next_split_directions.remove(&anchor);
+    }
   }
 
   /// Underlying config for the workspace.
@@ -80,7 +222,12 @@ impl Workspace {
   /// Uses `single_window_outer_gap` when the workspace has a single tiling
   /// window, otherwise falls back to `outer_gap`.
   pub fn outer_gaps(&self) -> RectDelta {
-    let is_single_window = self.tiling_children().nth(1).is_none();
+    let is_single_window = self
+      .descendants()
+      .filter(Container::is_tiling_window)
+      .take(2)
+      .count()
+      == 1;
 
     let gaps_config = &self.0.borrow().gaps_config;
     let gaps = if is_single_window {
@@ -160,6 +307,7 @@ impl Workspace {
       .try_collect()?;
 
     Ok(ContainerDto::Workspace(WorkspaceDto {
+      is_layout_locked: self.is_layout_locked(),
       id: self.id(),
       name: config.name,
       display_name: config.display_name,
@@ -195,5 +343,75 @@ impl std::fmt::Display for Workspace {
       self.config().name,
       self.tiling_direction(),
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::{GapsConfig, TilingDirection};
+  use wm_platform::{LengthValue, RectDelta};
+
+  use super::Workspace;
+  use crate::models::{SplitContainer, TilingWindow};
+
+  fn gaps_config() -> GapsConfig {
+    GapsConfig {
+      outer_gap: RectDelta::new(
+        LengthValue::from_px(10),
+        LengthValue::from_px(10),
+        LengthValue::from_px(10),
+        LengthValue::from_px(10),
+      ),
+      single_window_outer_gap: Some(RectDelta::new(
+        LengthValue::from_px(30),
+        LengthValue::from_px(30),
+        LengthValue::from_px(30),
+        LengthValue::from_px(30),
+      )),
+      ..GapsConfig::default()
+    }
+  }
+
+  #[test]
+  fn nested_bsp_windows_use_multi_window_outer_gap() {
+    let first = TilingWindow::mock().call();
+    let second = TilingWindow::mock().call();
+    let split = SplitContainer::mock()
+      .tiling_containers(vec![first.into(), second.into()])
+      .call();
+    let workspace = Workspace::mock()
+      .gaps_config(gaps_config())
+      .tiling_containers(vec![split.into()])
+      .call();
+
+    assert!(
+      (workspace.outer_gaps().left.amount - 10.0).abs() < f32::EPSILON
+    );
+  }
+
+  #[test]
+  fn nested_single_window_uses_single_window_outer_gap() {
+    let window = TilingWindow::mock().call();
+    let split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![window.into()])
+      .call();
+    let workspace = Workspace::mock()
+      .gaps_config(gaps_config())
+      .tiling_containers(vec![split.into()])
+      .call();
+
+    assert!(
+      (workspace.outer_gaps().left.amount - 30.0).abs() < f32::EPSILON
+    );
+  }
+
+  #[test]
+  fn empty_workspace_uses_multi_window_outer_gap() {
+    let workspace = Workspace::mock().gaps_config(gaps_config()).call();
+
+    assert!(
+      (workspace.outer_gaps().left.amount - 10.0).abs() < f32::EPSILON
+    );
   }
 }

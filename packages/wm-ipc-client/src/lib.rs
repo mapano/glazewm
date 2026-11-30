@@ -17,6 +17,10 @@ pub struct IpcClient {
 }
 
 impl IpcClient {
+  /// Sends the WebSocket closing handshake before dropping a short client.
+  pub async fn close(&mut self) -> anyhow::Result<()> {
+    self.stream.close(None).await.context("Failed to close IPC connection.")
+  }
   pub async fn connect() -> anyhow::Result<Self> {
     let server_addr = format!("ws://127.0.0.1:{DEFAULT_IPC_PORT}");
 

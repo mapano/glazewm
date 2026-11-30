@@ -11,9 +11,14 @@ use crate::{
 #[allow(clippy::needless_pass_by_value)]
 pub fn deactivate_workspace(
   workspace: Workspace,
-  state: &WmState,
+  state: &mut WmState,
 ) -> anyhow::Result<()> {
   info!("Deactivating workspace: {workspace}");
+
+  state.layout_memory.inactive.insert(
+    workspace.config().name,
+    crate::layout_memory::WorkspaceLayout::capture(&workspace),
+  );
 
   detach_container(workspace.clone().into())?;
 

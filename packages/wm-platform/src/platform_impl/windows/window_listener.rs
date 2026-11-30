@@ -26,7 +26,9 @@ thread_local! {
 
 /// Platform-specific implementation of [`WindowEventNotification`].
 #[derive(Clone, Debug)]
-pub struct WindowEventNotificationInner;
+pub struct WindowEventNotificationInner {
+  pub focus: crate::FocusEvidence,
+}
 
 /// Platform-specific implementation of [`WindowListener`].
 #[derive(Debug)]
@@ -127,7 +129,19 @@ impl WindowListener {
       return;
     };
 
-    let notification = crate::WindowEventNotification(None);
+    let notification = crate::WindowEventNotification(
+      (event_type == EVENT_SYSTEM_FOREGROUND).then(|| {
+        WindowEventNotificationInner {
+          focus: crate::FocusEvidence {
+            occurred_at: super::focus_intent::occurred_at(_event_time),
+            user_activation: super::focus_intent::consume(
+              handle,
+              _event_time,
+            ),
+          },
+        }
+      }),
+    );
 
     let event = match event_type {
       EVENT_OBJECT_DESTROY => WindowEvent::Destroyed {
@@ -138,8 +152,14 @@ impl WindowListener {
         window: NativeWindow::new(handle.0).into(),
         notification,
       },
-      EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => WindowEvent::Hidden {
+      EVENT_OBJECT_HIDE => WindowEvent::Hidden {
         window: NativeWindow::new(handle.0).into(),
+        is_cloak_event: false,
+        notification,
+      },
+      EVENT_OBJECT_CLOAKED => WindowEvent::Hidden {
+        window: NativeWindow::new(handle.0).into(),
+        is_cloak_event: true,
         notification,
       },
       EVENT_OBJECT_LOCATIONCHANGE => WindowEvent::MovedOrResized {
@@ -168,8 +188,14 @@ impl WindowListener {
         is_interactive_end: true,
         notification,
       },
-      EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => WindowEvent::Shown {
+      EVENT_OBJECT_SHOW => WindowEvent::Shown {
         window: NativeWindow::new(handle.0).into(),
+        is_cloak_event: false,
+        notification,
+      },
+      EVENT_OBJECT_UNCLOAKED => WindowEvent::Shown {
+        window: NativeWindow::new(handle.0).into(),
+        is_cloak_event: true,
         notification,
       },
       EVENT_OBJECT_NAMECHANGE => WindowEvent::TitleChanged {

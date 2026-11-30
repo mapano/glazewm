@@ -11,13 +11,19 @@ pub fn handle_window_title_changed(
   native_window: &NativeWindow,
   state: &mut WmState,
   config: &mut UserConfig,
+  title: Option<Result<String, String>>,
 ) -> anyhow::Result<()> {
   let found_window = state.window_from_native(native_window);
 
+  // Missing windows are reconciled by the cleanup timer through normal
+  // admission guards; title-change storms must not force native management.
   if let Some(window) = found_window {
     info!("Window title changed: {window}");
 
-    let title = try_warn!(window.native().title());
+    let title = try_warn!(title.unwrap_or_else(|| window
+      .native()
+      .title()
+      .map_err(|e| e.to_string())));
 
     window.update_native_properties(|properties| {
       properties.title = title;

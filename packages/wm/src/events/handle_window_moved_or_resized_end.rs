@@ -6,7 +6,10 @@ use wm_platform::{LengthValue, Point, Rect};
 
 use crate::{
   commands::{
-    container::{move_container_within_tree, wrap_in_split_container},
+    container::{
+      move_container_within_tree, replace_container,
+      wrap_in_split_container,
+    },
     window::{set_window_size, update_window_state},
   },
   events::update_floating_window_position,
@@ -154,17 +157,27 @@ fn drop_as_tiling_window(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<WindowContainer> {
-  tracing::info!(
-    "Tiling window drag ended: {}",
-    moved_window.as_window_container()?
-  );
-
   let mouse_pos = state.dispatcher.cursor_position()?;
+  drop_at(moved_window, &mouse_pos, state, config)
+}
+
+/// Applies an explicit drop using only cached geometry and pure layout
+/// changes.
+pub(crate) fn drop_at(
+  moved_window: &NonTilingWindow,
+  mouse_pos: &Point,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<WindowContainer> {
   let mouse_workspace = state
     .monitor_at_point(&mouse_pos)
     .and_then(|monitor| monitor.displayed_workspace())
     .or_else(|| moved_window.workspace())
     .context("Couldn't find workspace for window drop.")?;
+  anyhow::ensure!(
+    !mouse_workspace.is_layout_locked(),
+    "Workspace layout is locked."
+  );
 
   // Get the workspace, split containers, and other windows under the
   // dragged window.
@@ -223,28 +236,38 @@ fn drop_as_tiling_window(
   let drop_position =
     drop_position(&mouse_pos, &nearest_container.to_rect()?);
 
-  let moved_window = update_window_state(
-    moved_window.clone().into(),
-    WindowState::Tiling,
-    state,
-    config,
+  // Convert without re-inserting at a remembered/BSP position. Doing so
+  // would change the target's parent before applying the explicit drop.
+  let tiling_window = moved_window.to_tiling(config.value.gaps.clone());
+  replace_container(
+    &tiling_window.clone().into(),
+    &moved_window.parent().context("No parent.")?,
+    moved_window.index(),
   )?;
+  let moved_window: WindowContainer = tiling_window.into();
 
   let should_split = nearest_container.is_tiling_window()
-    && match tiling_direction {
-      TilingDirection::Horizontal => {
-        drop_position == DropPosition::Top
-          || drop_position == DropPosition::Bottom
-      }
-      TilingDirection::Vertical => {
-        drop_position == DropPosition::Left
-          || drop_position == DropPosition::Right
-      }
-    };
+    && (config.value.window_behavior.tiling_method
+      == wm_common::TilingMethod::Bsp
+      || match tiling_direction {
+        TilingDirection::Horizontal => {
+          drop_position == DropPosition::Top
+            || drop_position == DropPosition::Bottom
+        }
+        TilingDirection::Vertical => {
+          drop_position == DropPosition::Left
+            || drop_position == DropPosition::Right
+        }
+      });
 
   if should_split {
     let split_container = SplitContainer::new(
-      tiling_direction.inverse(),
+      match drop_position {
+        DropPosition::Left | DropPosition::Right => {
+          TilingDirection::Horizontal
+        }
+        _ => TilingDirection::Vertical,
+      },
       config.value.gaps.clone(),
     );
 
@@ -293,6 +316,49 @@ enum DropPosition {
   Right,
 }
 
+/// Computes the exact result through the same pure tree mutation used on
+/// drop. No platform synchronization or IPC events are performed during
+/// prediction.
+#[cfg(target_os = "windows")]
+pub fn update_drop_preview(state: &mut WmState, config: &UserConfig) {
+  let dragged = state.windows().into_iter().find_map(|w| {
+    w.active_drag().filter(|drag| !drag.is_from_floating)?;
+    w.as_non_tiling_window().cloned()
+  });
+  let Some(window) = dragged else {
+    state.drop_preview = None;
+    return;
+  };
+  let Ok(checkpoint) = crate::layout::TreeCheckpoint::capture(
+    &state.root_container.clone().into(),
+  ) else {
+    return;
+  };
+  let pending = state.pending_sync.clone();
+  let memory = state.layout_memory.clone();
+  let events = state.buffered_events.replace(Some(Vec::new()));
+  let rect = drop_as_tiling_window(&window, state, config)
+    .and_then(|w| w.to_rect());
+  checkpoint.restore();
+  state.pending_sync = pending;
+  state.layout_memory = memory;
+  state.buffered_events.replace(events);
+  match rect {
+    Ok(rect) => {
+      if state.drop_preview.is_none() {
+        state.drop_preview = wm_platform::DropPreview::new().ok();
+      }
+      if let Some(preview) = &state.drop_preview {
+        if let Err(error) = preview.show(&rect) {
+          tracing::warn!("Drop preview failed: {error}");
+          state.drop_preview = None;
+        }
+      }
+    }
+    Err(_) => state.drop_preview = None,
+  }
+}
+
 /// Gets the drop position for a window based on the mouse position.
 ///
 /// This approach divides the window rect into an "X", creating four
@@ -301,7 +367,9 @@ fn drop_position(mouse_pos: &Point, rect: &Rect) -> DropPosition {
   let delta_x = mouse_pos.x - rect.center_point().x;
   let delta_y = mouse_pos.y - rect.center_point().y;
 
-  if delta_x.abs() > delta_y.abs() {
+  if i64::from(delta_x).abs() * i64::from(rect.height().max(1))
+    > i64::from(delta_y).abs() * i64::from(rect.width().max(1))
+  {
     // Window is in the left or right triangle.
     if delta_x > 0 {
       DropPosition::Right

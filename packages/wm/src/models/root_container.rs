@@ -22,6 +22,7 @@ use crate::{
 #[derive(Clone)]
 pub struct RootContainer(Rc<RefCell<RootContainerInner>>);
 
+#[derive(Clone)]
 struct RootContainerInner {
   id: Uuid,
   parent: Option<Container>,
@@ -43,6 +44,15 @@ impl Default for RootContainer {
 }
 
 impl RootContainer {
+  /// Captures independent field values for restoring a failed transaction.
+  pub(crate) fn checkpoint(&self) -> Box<dyn Fn()> {
+    let target = self.clone();
+    let saved = self.0.borrow().clone();
+    Box::new(move || {
+      *target.0.borrow_mut() = saved.clone();
+    })
+  }
+
   pub fn new() -> Self {
     Self::default()
   }

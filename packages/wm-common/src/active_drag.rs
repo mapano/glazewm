@@ -16,6 +16,10 @@ pub struct ActiveDrag {
   ///
   /// Used to calculate movement distance.
   pub initial_position: Rect,
+  /// Most recent sample; allows a restore-size event before actual
+  /// movement.
+  #[serde(default)]
+  pub previous_position: Option<Rect>,
 }
 
 #[derive(Debug, Copy, Clone, Deserialize, PartialEq, Serialize)]

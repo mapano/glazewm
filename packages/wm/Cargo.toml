@@ -19,6 +19,7 @@ tauri-winres = { workspace = true }
 
 [dependencies]
 anyhow = { workspace = true }
+regex = { workspace = true }
 auto-launch = "0.5"
 ambassador = "0.4"
 clap = { workspace = true }
