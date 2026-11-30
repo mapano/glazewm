@@ -21,7 +21,7 @@ fn focus(parent: &impl CommonGetters) -> Vec<Uuid> {
 }
 
 fn assert_share(child: &impl TilingSizeGetters, expected: f32) {
-  assert!((child.tiling_size() - expected).abs() < 0.000001);
+  assert!((child.tiling_size() - expected).abs() < 0.000_001);
 }
 
 #[test]
@@ -52,7 +52,10 @@ fn replacement_of_only_child_preserves_attached_split_and_logical_id(
   assert_eq!(order(&split), vec![replacement.id()]);
   assert_eq!(focus(&split), vec![original.id()]);
   assert!(original.is_detached());
-  assert!(replacement.parent() == Some(parent));
+  assert_eq!(
+    replacement.parent().as_ref().map(CommonGetters::id),
+    Some(parent.id())
+  );
   assert_share(&replacement, 1.0);
   assert_share(&split, 0.3);
   assert_share(&neighbor, 0.7);
@@ -145,7 +148,10 @@ fn locked_workspace_rejects_swap_and_keeps_reserved_split(
 
   assert_eq!(order(&workspace), before.0[1..]);
   assert_eq!(focus(&workspace), before.1[1..]);
-  assert!(reservation.parent() == Some(parent.clone()));
+  assert_eq!(
+    reservation.parent().as_ref().map(CommonGetters::id),
+    Some(parent.id())
+  );
   assert_eq!(b.to_rect()?, before.2);
   layout::validate(&parent)?;
   workspace.set_layout_locked(false)?;
@@ -256,8 +262,14 @@ fn invalid_destinations_leave_links_focus_and_shares_unchanged(
   assert_eq!(focus(&workspace), vec![split.id(), neighbor.id()]);
   assert_eq!(order(&split), vec![leaf.id()]);
   assert_eq!(focus(&split), vec![leaf.id()]);
-  assert!(leaf.parent() == Some(split_node));
-  assert!(split.parent() == Some(parent));
+  assert_eq!(
+    leaf.parent().as_ref().map(CommonGetters::id),
+    Some(split_node.id())
+  );
+  assert_eq!(
+    split.parent().as_ref().map(CommonGetters::id),
+    Some(parent.id())
+  );
   assert_eq!(
     [
       leaf.tiling_size().to_bits(),
