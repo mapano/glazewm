@@ -155,6 +155,7 @@ fn duplicate_stream_has_zero_checkpoints_and_preserves_layout_history_and_save(
   assert!(wm.event_rx.try_recv().is_err());
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn visibility_ack_uses_current_generation_and_does_not_repeat_setter() {
   use crate::sync_tasks::Operation;
@@ -223,6 +224,49 @@ fn visibility_ack_uses_current_generation_and_does_not_repeat_setter() {
     .contains_key(&(window.id(), Operation::Visibility)));
   assert_eq!(wm.state.layout_memory.undo.len(), 0);
   assert!(wm.state.layout_memory.dirty_since.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn corner_placement_does_not_wait_for_visibility_acknowledgement() {
+  use wm_common::{DisplayState, HideMethod};
+
+  let (mut wm, mut config, native, mut observer) = fixture(10, 0);
+  config.value.general.hide_method = HideMethod::Cloak;
+  let window = wm.state.window_from_native(&native).unwrap();
+  let visible = window.workspace().unwrap().is_displayed();
+  window.set_display_state(if visible {
+    DisplayState::Showing
+  } else {
+    DisplayState::Hiding
+  });
+  assert_eq!(config.hide_method_for(&window), HideMethod::PlaceInCorner);
+  let now = Instant::now();
+  wm.state.layout_memory.sync_tasks.drive(
+    window.id(),
+    crate::sync_tasks::Operation::Visibility,
+    format!("{visible}:PlaceInCorner"),
+    now,
+    Duration::from_millis(250),
+    || Ok(false),
+    || Ok(()),
+  );
+
+  let event = PlatformEvent::Window(WindowEvent::Shown {
+    window: native,
+    is_cloak_event: false,
+    notification: WindowEventNotification(None),
+  });
+  let (decision, reads) = event_preparation::prepare(
+    &event,
+    &wm.state,
+    &config,
+    &mut observer,
+    now + Duration::from_millis(16),
+  );
+  assert!(matches!(decision, event_preparation::Decision::Transaction));
+  assert!(reads.visible.is_none());
+  assert_eq!(observer.reads, 0);
 }
 
 #[test]
@@ -434,6 +478,7 @@ fn prepared_and_full_paths_agree_on_layout_focus_history_save_and_events()
 
 /// Emulates the original deep backups while keeping the current safe
 /// handler.
+#[cfg(target_os = "windows")]
 fn baseline(
   wm: &mut crate::wm::WindowManager,
   config: &mut crate::user_config::UserConfig,
@@ -477,6 +522,7 @@ fn median(mut samples: Vec<u128>) -> u128 {
 }
 
 /// Recreates a waiting visibility operation outside the timed section.
+#[cfg(target_os = "windows")]
 fn ack_event(
   wm: &mut crate::wm::WindowManager,
   config: &crate::user_config::UserConfig,
@@ -507,6 +553,7 @@ fn ack_event(
   })
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 #[ignore = "release-only isolated performance measurement"]
 fn event_release_benchmark() {
