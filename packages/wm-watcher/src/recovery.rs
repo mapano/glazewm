@@ -12,7 +12,10 @@ pub(crate) struct RecoveryState {
 }
 
 impl RecoveryState {
-  pub(crate) fn replace(&mut self, snapshot: WindowsData) {
+  pub(crate) fn replace(&mut self, snapshot: WindowsData) -> bool {
+    if snapshot.event_sequence < self.sequence {
+      return false;
+    }
     self.handles = snapshot
       .windows
       .into_iter()
@@ -24,11 +27,17 @@ impl RecoveryState {
       })
       .collect();
     self.sequence = snapshot.event_sequence;
+    true
   }
 
   /// Returns true only for a newly observed graceful shutdown.
   pub(crate) fn apply(&mut self, sequence: u64, event: WmEvent) -> bool {
-    if sequence <= self.sequence {
+    // Shutdown is never represented by a window snapshot. A buffered
+    // shutdown still matters even if its sequence is in that snapshot.
+    if matches!(event, WmEvent::ApplicationExiting) {
+      return true;
+    }
+    if (sequence != 0 || self.sequence != 0) && sequence <= self.sequence {
       return false;
     }
     self.sequence = sequence;
@@ -48,7 +57,6 @@ impl RecoveryState {
           self.handles.remove(&unmanaged_handle);
         }
       }
-      WmEvent::ApplicationExiting => return true,
       _ => {}
     }
     false

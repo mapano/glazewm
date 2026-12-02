@@ -20,7 +20,11 @@ pub fn enable_binding_mode(
   state.binding_modes = vec![binding_mode.clone()];
 
   state.emit_event(WmEvent::BindingModesChanged {
-    new_binding_modes: state.binding_modes.clone(),
+    new_binding_modes: state
+      .binding_modes
+      .iter()
+      .map(|mode| serde_json::json!(mode))
+      .collect(),
   });
 
   Ok(())

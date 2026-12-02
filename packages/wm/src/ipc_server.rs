@@ -1,437 +1,134 @@
-use std::{iter, net::SocketAddr};
+use std::collections::HashMap;
 
-use anyhow::{bail, Context};
-use clap::Parser;
-use futures_util::{SinkExt, StreamExt};
 use tokio::{
-  net::{TcpListener, TcpStream},
-  sync::{broadcast, mpsc},
+  net::TcpListener,
+  sync::{broadcast, mpsc, oneshot},
   task,
 };
-use tokio_tungstenite::{
-  accept_hdr_async,
-  tungstenite::{
-    handshake::server::{ErrorResponse, Request, Response},
-    http::{
-      header::{HOST, ORIGIN},
-      uri::Authority,
-      StatusCode,
-    },
-    Message,
-  },
-};
-use tracing::{info, warn};
 use uuid::Uuid;
 use wm_common::{
-  AppCommand, AppMetadataData, BindingModesData, ClientResponseData,
-  ClientResponseMessage, CommandData, EventSubscribeData,
-  EventSubscriptionMessage, FocusedData, MonitorsData, QueryCommand,
-  ServerMessage, SubscribableEvent, TilingDirectionData, WindowsData,
-  WmEvent, WorkspacesData, DEFAULT_IPC_PORT,
+  AppCommand, ClientResponseData, ClientResponseMessage,
+  EventSubscribeData, EventSubscriptionMessage, QueryCommand,
+  ServerMessage, SubscribableEvent, WmEvent, DEFAULT_IPC_PORT,
 };
 
-use crate::{
-  traits::{CommonGetters, TilingDirectionGetters},
-  user_config::UserConfig,
-  wm::WindowManager,
-};
+use crate::{user_config::UserConfig, wm::WindowManager};
+
+mod commands;
+mod transport;
+
+use transport::CommandRequest;
+
+type PublishedEvent = (u64, SubscribableEvent, WmEvent);
 
 pub struct IpcServer {
   abort_handle: task::AbortHandle,
-  pub message_rx: mpsc::UnboundedReceiver<(
-    String,
-    mpsc::UnboundedSender<Message>,
-    broadcast::Sender<()>,
-  )>,
-  _event_rx: broadcast::Receiver<(u64, SubscribableEvent, WmEvent)>,
-  event_tx: broadcast::Sender<(u64, SubscribableEvent, WmEvent)>,
+  pub(crate) message_rx: mpsc::UnboundedReceiver<CommandRequest>,
+  event_tx: broadcast::Sender<PublishedEvent>,
   event_sequence: u64,
-  _unsubscribe_rx: broadcast::Receiver<Uuid>,
-  unsubscribe_tx: broadcast::Sender<Uuid>,
+  subscriptions: HashMap<Uuid, oneshot::Sender<()>>,
 }
 
 impl IpcServer {
   pub async fn start() -> anyhow::Result<Self> {
-    let (message_tx, message_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = broadcast::channel(16);
-    let (unsubscribe_tx, _unsubscribe_rx) = broadcast::channel(16);
+    let address = format!("127.0.0.1:{DEFAULT_IPC_PORT}");
+    let listener = TcpListener::bind(&address).await?;
+    tracing::info!(%address, "IPC server started");
+    let (sender, receiver) = mpsc::unbounded_channel();
+    Ok(Self::new(transport::accept(listener, sender), receiver))
+  }
 
-    let server_addr = format!("127.0.0.1:{DEFAULT_IPC_PORT}");
-    let server = TcpListener::bind(server_addr.clone()).await?;
-    info!("IPC server started on: '{}'.", server_addr);
-
-    let task = task::spawn(async move {
-      while let Ok((stream, addr)) = server.accept().await {
-        let message_tx = message_tx.clone();
-
-        task::spawn(async move {
-          if let Err(err) =
-            Self::handle_connection(stream, addr, message_tx).await
-          {
-            warn!("Error handling connection: {}", err);
-          }
-        });
-      }
-    });
-
-    Ok(Self {
-      abort_handle: task.abort_handle(),
-      #[allow(clippy::used_underscore_binding)]
-      _event_rx,
-      event_tx,
-      event_sequence: 0,
+  fn new(
+    abort_handle: task::AbortHandle,
+    message_rx: mpsc::UnboundedReceiver<CommandRequest>,
+  ) -> Self {
+    Self {
+      abort_handle,
       message_rx,
-      unsubscribe_tx,
-      #[allow(clippy::used_underscore_binding)]
-      _unsubscribe_rx,
-    })
-  }
-
-  async fn handle_connection(
-    stream: TcpStream,
-    addr: SocketAddr,
-    message_tx: mpsc::UnboundedSender<(
-      String,
-      mpsc::UnboundedSender<Message>,
-      broadcast::Sender<()>,
-    )>,
-  ) -> anyhow::Result<()> {
-    info!("Incoming IPC connection from: {}.", addr);
-
-    let port = stream.local_addr()?.port();
-    let ws_stream = accept_hdr_async(
-      stream,
-      move |request: &Request, response: Response| {
-        validate_handshake(request, response, port)
-      },
-    )
-    .await
-    .context("Error during websocket handshake.")?;
-
-    let (mut outgoing, mut incoming) = ws_stream.split();
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel();
-    let (disconnection_tx, _) = broadcast::channel(16);
-    let mut pending_requests = 0usize;
-    let mut query_only = true;
-    let mut sent_response = false;
-
-    let res = async {
-      loop {
-        tokio::select! {
-          Some(response) = response_rx.recv() => {
-            outgoing.send(response).await?;
-            pending_requests = pending_requests.saturating_sub(1);
-            sent_response = true;
-          }
-          message = incoming.next() => {
-            match message {
-              Some(Ok(message)) => {
-                if message.is_close() {
-                  // Reading Close queues its acknowledgement in tungstenite.
-                  outgoing.flush().await?;
-                  break Ok(());
-                }
-                if message.is_text() || message.is_binary() {
-                  let text = message.to_text()?;
-                  query_only &= matches!(
-                    AppCommand::try_parse_from(iter::once("").chain(text.split_whitespace())),
-                    Ok(AppCommand::Query { .. })
-                  );
-                  pending_requests += 1;
-                  message_tx.send((
-                    text.to_string(),
-                    response_tx.clone(),
-                    disconnection_tx.clone(),
-                  ))?;
-                }
-              }
-              Some(Err(err)) => {
-                if query_only && sent_response && pending_requests == 0
-                  && matches!(err, tokio_tungstenite::tungstenite::Error::Protocol(
-                    tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
-                  ) | tokio_tungstenite::tungstenite::Error::Io(_))
-                {
-                  tracing::debug!(%addr, %err, "Query client disconnected after response");
-                  break Ok(());
-                }
-                bail!("WebSocket error: {}", err);
-              },
-              None => {
-                // WebSocket connection closed.
-                break Ok(());
-              },
-            }
-          }
-        }
-      }
+      event_tx: broadcast::channel(16).0,
+      event_sequence: 0,
+      subscriptions: HashMap::new(),
     }
-    .await;
-
-    info!("IPC disconnection from: {}.", addr);
-
-    // No subscribers is normal for short query and command connections.
-    let _ = disconnection_tx.send(());
-
-    res
   }
 
-  pub fn process_message(
+  pub(crate) fn process_message(
     &mut self,
-    message: String,
-    response_tx: &mpsc::UnboundedSender<Message>,
-    disconnection_tx: &broadcast::Sender<()>,
+    request: CommandRequest,
     wm: &mut WindowManager,
     config: &mut UserConfig,
+    mut observe_event: impl FnMut(
+      &WmEvent,
+      &crate::wm_state::WmState,
+      &UserConfig,
+    ),
   ) -> anyhow::Result<()> {
-    let app_command = AppCommand::try_parse_from(
-      iter::once("").chain(message.split_whitespace()),
-    );
+    let CommandRequest {
+      message,
+      command,
+      response,
+    } = request;
+    self.subscriptions.retain(|_, stop| !stop.is_closed());
 
-    // Flush committed events before capturing windows so the watermark
-    // includes every state change already represented by the snapshot.
+    // Drain committed events so query windows describes the same moment
+    // as its event watermark.
     if matches!(
-      &app_command,
+      &command,
       Ok(AppCommand::Query {
         command: QueryCommand::Windows
       })
     ) {
       while let Ok(event) = wm.event_rx.try_recv() {
-        self.process_event(event)?;
+        observe_event(&event, &wm.state, config);
+        self.process_event(event);
       }
     }
 
-    let response_data =
-      app_command
-        .map_err(anyhow::Error::msg)
-        .and_then(|app_command| {
-          self.handle_app_command(
-            app_command,
-            response_tx,
-            disconnection_tx,
-            wm,
-            config,
-          )
-        });
+    let data = match command {
+      Ok(AppCommand::Sub { events }) => {
+        return self.subscribe(message, response, events)
+      }
+      Ok(AppCommand::Unsub { subscription_id }) => {
+        if let Some(stop) = self.subscriptions.remove(&subscription_id) {
+          let _ = stop.send(());
+        }
+        Ok(ClientResponseData::EventUnsubscribe)
+      }
+      Ok(command) => {
+        commands::execute(command, self.event_sequence, wm, config)
+      }
+      Err(error) => Err(error),
+    };
+    send_response(message, &response, data)
+  }
 
-    // Respond to the client with the result of the command.
-    response_tx
-      .send(Self::to_client_response_msg(message, response_data)?)
-      .map_err(|err| {
-        anyhow::anyhow!("Failed to send response: {}", err)
-      })?;
-
+  fn subscribe(
+    &mut self,
+    message: String,
+    response: mpsc::UnboundedSender<ServerMessage>,
+    events: Vec<SubscribableEvent>,
+  ) -> anyhow::Result<()> {
+    let id = Uuid::new_v4();
+    let event_rx = self.event_tx.subscribe();
+    let (stop, unsubscribe) = oneshot::channel();
+    send_response(
+      message,
+      &response,
+      Ok(ClientResponseData::EventSubscribe(EventSubscribeData {
+        subscription_id: id,
+      })),
+    )?;
+    self.subscriptions.insert(id, stop);
+    task::spawn(forward_subscription(
+      id,
+      events,
+      response,
+      event_rx,
+      unsubscribe,
+    ));
     Ok(())
   }
 
-  #[allow(clippy::too_many_lines)]
-  fn handle_app_command(
-    &self,
-    app_command: AppCommand,
-    response_tx: &mpsc::UnboundedSender<Message>,
-    disconnection_tx: &broadcast::Sender<()>,
-    wm: &mut WindowManager,
-    config: &mut UserConfig,
-  ) -> anyhow::Result<ClientResponseData> {
-    let response_data = match app_command {
-      AppCommand::Query { command } => match command {
-        QueryCommand::LayoutStatus => {
-          ClientResponseData::Layout(serde_json::json!({
-            "layoutStatus": {"error": wm.state.layout_memory.error,
-              "syncPending": wm.state.has_pending_platform_sync(),
-              "unresolved":wm.state.layout_memory.unresolved,
-              "undoCount":wm.state.layout_memory.undo.len(), "redoCount":wm.state.layout_memory.redo.len(),
-              "protected":wm.state.layout_memory.protect_file,
-              "globalSyncFailure":wm.state.layout_memory.global_sync_failure.as_ref().map(|f| serde_json::json!({"attempts":f.attempts,"error":f.error})),
-              "recentOperations":wm.state.layout_memory.sync_tasks.recent.iter().map(|t| serde_json::json!({"windowId":t.id,"operation":format!("{:?}",t.operation),"phase":format!("{:?}",t.phase),"generation":t.generation,"setterCalls":t.attempts})).collect::<Vec<_>>(),
-              "operationFailures":wm.state.layout_memory.sync_tasks.failures.iter().map(|((id, operation), f)| serde_json::json!({"windowId":id,"operation":format!("{operation:?}"),"desired":f.desired,"attempts":f.attempts,"phase":format!("{:?}",f.phase),"generation":f.generation,"setterCalls":f.attempts,"ackDeadlineInMs":f.deadline.map(|at| at.saturating_duration_since(std::time::Instant::now()).as_millis()),"exhausted":f.phase == crate::sync_tasks::Phase::Exhausted,"retryInMs":f.next_attempt.saturating_duration_since(std::time::Instant::now()).as_millis(),"error":f.error})).collect::<Vec<_>>(),
-              "savePath":crate::layout_memory::LayoutMemory::path(config),
-              "savePending":wm.state.layout_memory.dirty_since.is_some(),
-              "syncFailures":[],
-              "lockedWorkspaces":wm.state.workspaces().iter().filter(|w| w.is_layout_locked()).map(|w| w.config().name).collect::<Vec<_>>()}
-          }))
-        }
-        QueryCommand::GameDesktop => {
-          #[cfg(target_os = "windows")]
-          {
-            ClientResponseData::Layout(serde_json::json!({"gameDesktop": {
-              "enabled": config.value.general.game_desktop.enabled,
-              "name": config.value.general.game_desktop.name,
-              "suspended": wm.state.game_desktop.suspended,
-              "onGamesDesktop": wm.state.game_desktop.on_games,
-              "desktopId": wm.state.game_desktop.games.map(Uuid::from_u128),
-              "returnDesktopId": wm.state.game_desktop.home.map(Uuid::from_u128),
-              "windows": wm.state.game_desktop.windows.keys().map(|id| id.0).collect::<Vec<_>>(),
-              "error": wm.state.game_desktop.error,
-            }}))
-          }
-          #[cfg(not(target_os = "windows"))]
-          {
-            ClientResponseData::Layout(
-              serde_json::json!({"gameDesktop": {"enabled": false}}),
-            )
-          }
-        }
-        QueryCommand::LayoutHistory => ClientResponseData::Layout(
-          serde_json::json!({"layoutHistory":wm.state.layout_memory.history}),
-        ),
-        QueryCommand::Windows => {
-          ClientResponseData::Windows(WindowsData {
-            event_sequence: self.event_sequence,
-            windows: wm
-              .state
-              .windows()
-              .into_iter()
-              .map(|window| window.to_dto())
-              .try_collect()?,
-          })
-        }
-        QueryCommand::Workspaces => {
-          ClientResponseData::Workspaces(WorkspacesData {
-            workspaces: wm
-              .state
-              .workspaces()
-              .into_iter()
-              .map(|workspace| workspace.to_dto())
-              .try_collect()?,
-          })
-        }
-        QueryCommand::Monitors => {
-          ClientResponseData::Monitors(MonitorsData {
-            monitors: wm
-              .state
-              .monitors()
-              .into_iter()
-              .map(|monitor| monitor.to_dto())
-              .try_collect()?,
-          })
-        }
-        QueryCommand::BindingModes => {
-          ClientResponseData::BindingModes(BindingModesData {
-            binding_modes: wm.state.binding_modes.clone(),
-          })
-        }
-        QueryCommand::Focused => {
-          let focused_container = wm
-            .state
-            .focused_container()
-            .context("No focused container.")?;
-
-          ClientResponseData::Focused(FocusedData {
-            focused: focused_container.to_dto()?,
-          })
-        }
-        QueryCommand::AppMetadata => {
-          ClientResponseData::AppMetadata(AppMetadataData {
-            version: env!("VERSION_NUMBER").to_string(),
-            build_id: env!("WM_BUILD_ID").to_string(),
-          })
-        }
-        QueryCommand::TilingDirection => {
-          let direction_container = wm
-            .state
-            .focused_container()
-            .and_then(|focused| focused.direction_container())
-            .context("No direction container.")?;
-
-          ClientResponseData::TilingDirection(TilingDirectionData {
-            direction_container: direction_container.to_dto()?,
-            tiling_direction: direction_container.tiling_direction(),
-          })
-        }
-        QueryCommand::Paused => {
-          ClientResponseData::Paused(wm.state.is_paused)
-        }
-      },
-      AppCommand::Command {
-        subject_container_id,
-        command,
-      } => {
-        let result = wm.process_commands(
-          &vec![command],
-          subject_container_id,
-          config,
-        )?;
-
-        ClientResponseData::Command(CommandData {
-          subject_container_id: result.value,
-          sync_pending: result.sync_pending,
-        })
-      }
-      AppCommand::Sub { events } => {
-        let subscription_id = Uuid::new_v4();
-        info!("New event subscription {}: {:?}", subscription_id, events);
-
-        let response_tx = response_tx.clone();
-        let event_rx = self.event_tx.subscribe();
-        let unsubscribe_rx = self.unsubscribe_tx.subscribe();
-        let disconnection_rx = disconnection_tx.subscribe();
-
-        task::spawn(forward_subscription(
-          subscription_id,
-          events,
-          response_tx,
-          event_rx,
-          unsubscribe_rx,
-          disconnection_rx,
-        ));
-
-        ClientResponseData::EventSubscribe(EventSubscribeData {
-          subscription_id,
-        })
-      }
-      AppCommand::Unsub { subscription_id } => {
-        self
-          .unsubscribe_tx
-          .send(subscription_id)
-          .context("Failed to unsubscribe from event.")?;
-
-        ClientResponseData::EventUnsubscribe
-      }
-      AppCommand::Start { .. } | AppCommand::Config { .. } => {
-        bail!("Unsupported IPC command.")
-      }
-    };
-
-    Ok(response_data)
-  }
-
-  fn to_client_response_msg(
-    client_message: String,
-    response_data: anyhow::Result<ClientResponseData>,
-  ) -> anyhow::Result<Message> {
-    let error = response_data.as_ref().err().map(ToString::to_string);
-    let success = response_data.as_ref().is_ok();
-
-    let message = ServerMessage::ClientResponse(ClientResponseMessage {
-      client_message,
-      data: response_data.ok(),
-      error,
-      success,
-    });
-
-    let message_json = serde_json::to_string(&message)?;
-    Ok(Message::Text(message_json.into()))
-  }
-
-  fn to_event_subscription_msg(
-    subscription_id: Uuid,
-    sequence: u64,
-    event: WmEvent,
-  ) -> anyhow::Result<Message> {
-    let message =
-      ServerMessage::EventSubscription(EventSubscriptionMessage {
-        sequence,
-        data: Some(event),
-        error: None,
-        subscription_id,
-        success: true,
-      });
-
-    let message_json = serde_json::to_string(&message)?;
-    Ok(Message::Text(message_json.into()))
-  }
-
-  pub fn process_event(&mut self, event: WmEvent) -> anyhow::Result<()> {
+  pub fn process_event(&mut self, event: WmEvent) {
     let event_type = match event {
       WmEvent::ApplicationExiting => SubscribableEvent::ApplicationExiting,
       WmEvent::BindingModesChanged { .. } => {
@@ -467,90 +164,75 @@ impl IpcServer {
     };
 
     self.event_sequence += 1;
-    self
-      .event_tx
-      .send((self.event_sequence, event_type, event))
-      .map_err(|err| anyhow::anyhow!("Failed to send event: {}", err))?;
-
-    Ok(())
+    let _ = self.event_tx.send((self.event_sequence, event_type, event));
   }
 
-  pub fn stop(&self) {
-    info!("Shutting down IPC server.");
+  fn stop(&self) {
+    tracing::info!("Shutting down IPC listener");
     self.abort_handle.abort();
   }
 }
 
-/// Browser-originated WebSockets must never enter the native command API.
-/// Native clients (CLI, watcher, YASB) send no Origin header. Validate
-/// Host as well so a rebinding hostname cannot address the loopback
-/// listener.
-fn validate_handshake(
-  request: &Request,
-  response: Response,
-  port: u16,
-) -> Result<Response, ErrorResponse> {
-  let local_host = request
-    .headers()
-    .get(HOST)
-    .and_then(|value| value.to_str().ok())
-    .and_then(|value| value.parse::<Authority>().ok())
-    .is_some_and(|authority| {
-      matches!(
-        authority.host().to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "[::1]"
-      ) && authority.port_u16() == Some(port)
-    });
-  if request.headers().contains_key(ORIGIN) || !local_host {
-    let mut denied = ErrorResponse::new(Some(
-      "IPC accepts native loopback clients without Origin only.".into(),
-    ));
-    *denied.status_mut() = StatusCode::FORBIDDEN;
-    return Err(denied);
-  }
-  Ok(response)
+fn send_response(
+  client_message: String,
+  response: &mpsc::UnboundedSender<ServerMessage>,
+  result: anyhow::Result<ClientResponseData>,
+) -> anyhow::Result<()> {
+  let error = result.as_ref().err().map(ToString::to_string);
+  let success = result.is_ok();
+  response
+    .send(ServerMessage::ClientResponse(ClientResponseMessage {
+      client_message,
+      data: result.ok(),
+      error,
+      success,
+    }))
+    .map_err(|_| {
+      anyhow::anyhow!("IPC connection closed before the reply.")
+    })
 }
 
 async fn forward_subscription(
-  subscription_id: Uuid,
+  id: Uuid,
   events: Vec<SubscribableEvent>,
-  response_tx: mpsc::UnboundedSender<Message>,
-  mut event_rx: broadcast::Receiver<(u64, SubscribableEvent, WmEvent)>,
-  mut unsubscribe_rx: broadcast::Receiver<Uuid>,
-  mut disconnection_rx: broadcast::Receiver<()>,
+  response: mpsc::UnboundedSender<ServerMessage>,
+  mut incoming: broadcast::Receiver<PublishedEvent>,
+  unsubscribe: oneshot::Receiver<()>,
 ) {
+  let cancel = async {
+    // Dropping the server closes the event stream. Let buffered events
+    // drain even if the server drops its subscription registry first.
+    if unsubscribe.await.is_err() {
+      std::future::pending::<()>().await;
+    }
+  };
+  tokio::pin!(cancel);
   loop {
     let message = tokio::select! {
-      _ = disconnection_rx.recv() => break,
-      result = unsubscribe_rx.recv() => {
-        match result {
-          Ok(id) if id == subscription_id => break,
-          Err(broadcast::error::RecvError::Closed) => break,
-          _ => continue,
-        }
-      }
-      result = event_rx.recv() => {
-        match result {
-          Ok((sequence, event_type, event)) => {
-            if !events.contains(&event_type) && !events.contains(&SubscribableEvent::All) { continue; }
-            IpcServer::to_event_subscription_msg(subscription_id, sequence, event)
+      biased;
+      () = &mut cancel => break,
+      () = response.closed() => break,
+      event = incoming.recv() => match event {
+        Ok((sequence, kind, event)) => {
+          if !events.contains(&kind) && !events.contains(&SubscribableEvent::All) {
+            continue;
           }
-          Err(broadcast::error::RecvError::Lagged(skipped)) => {
-            // Surface the gap, then keep receiving. Consumers rebuild from
-            // query windows and discard buffered events up to its watermark.
-            serde_json::to_string(&ServerMessage::EventSubscription(EventSubscriptionMessage {
-              sequence: 0, data: None, subscription_id, success: false,
-              error: Some(format!("Event stream lagged by {skipped} messages; resynchronize with query windows.")),
-            })).map(|json| Message::Text(json.into())).map_err(Into::into)
-          }
-          Err(broadcast::error::RecvError::Closed) => break,
+          EventSubscriptionMessage { sequence, data: Some(event), error: None, subscription_id: id, success: true }
         }
+        Err(broadcast::error::RecvError::Lagged(skipped)) => EventSubscriptionMessage {
+          sequence: 0,
+          data: None,
+          subscription_id: id,
+          success: false,
+          error: Some(format!("Event stream lagged by {skipped} messages; resynchronize with query windows.")),
+        },
+        Err(broadcast::error::RecvError::Closed) => break,
       }
     };
-    if let Err(error) = message
-      .and_then(|message| response_tx.send(message).map_err(Into::into))
+    if response
+      .send(ServerMessage::EventSubscription(message))
+      .is_err()
     {
-      tracing::debug!(%error, "Event subscription ended");
       break;
     }
   }
@@ -564,6 +246,16 @@ impl Drop for IpcServer {
 
 #[cfg(test)]
 mod connection_tests {
+  use anyhow::Context;
+  use futures_util::{SinkExt, StreamExt};
+  use tokio_tungstenite::tungstenite::{
+    http::{
+      header::{HOST, ORIGIN},
+      StatusCode,
+    },
+    Message,
+  };
+
   use super::*;
 
   #[tokio::test]
@@ -584,7 +276,7 @@ mod connection_tests {
       let (tx, mut commands) = mpsc::unbounded_channel();
       let server = tokio::spawn(async move {
         let (socket, peer) = listener.accept().await.unwrap();
-        IpcServer::handle_connection(socket, peer, tx).await
+        transport::handle_connection(socket, peer, tx).await
       });
       let mut request =
         format!("ws://{address}").into_client_request().unwrap();
@@ -635,8 +327,7 @@ mod connection_tests {
   async fn lagged_subscription_reports_gap_and_keeps_forwarding() {
     let id = Uuid::new_v4();
     let (events, receiver) = broadcast::channel(16);
-    let (_unsub, unsub_rx) = broadcast::channel(16);
-    let (disconnect, disconnect_rx) = broadcast::channel(16);
+    let (unsubscribe, unsubscribe_rx) = oneshot::channel();
     let (responses, mut messages) = mpsc::unbounded_channel();
     for sequence in 1..=32 {
       events
@@ -652,8 +343,7 @@ mod connection_tests {
       vec![SubscribableEvent::All],
       responses,
       receiver,
-      unsub_rx,
-      disconnect_rx,
+      unsubscribe_rx,
     ));
     let gap = tokio::time::timeout(
       std::time::Duration::from_secs(1),
@@ -662,9 +352,7 @@ mod connection_tests {
     .await
     .unwrap()
     .unwrap();
-    let ServerMessage::EventSubscription(gap) =
-      serde_json::from_str(gap.to_text().unwrap()).unwrap()
-    else {
+    let ServerMessage::EventSubscription(gap) = gap else {
       panic!("Missing gap notification")
     };
     assert!(!gap.success);
@@ -678,9 +366,7 @@ mod connection_tests {
       .await
       .unwrap()
       .unwrap();
-      let ServerMessage::EventSubscription(event) =
-        serde_json::from_str(message.to_text().unwrap()).unwrap()
-      else {
+      let ServerMessage::EventSubscription(event) = message else {
         panic!("Missing event")
       };
       assert!(event.success);
@@ -700,13 +386,11 @@ mod connection_tests {
     .await
     .unwrap()
     .unwrap();
-    let ServerMessage::EventSubscription(event) =
-      serde_json::from_str(message.to_text().unwrap()).unwrap()
-    else {
+    let ServerMessage::EventSubscription(event) = message else {
       panic!("Missing final event")
     };
     assert_eq!(event.sequence, 33);
-    disconnect.send(()).unwrap();
+    unsubscribe.send(()).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(1), forwarding)
       .await
       .unwrap()
@@ -722,41 +406,153 @@ mod connection_tests {
     wm.state
       .emit_event(WmEvent::PauseChanged { is_paused: false });
     let task = tokio::spawn(std::future::pending::<()>());
-    let (event_tx, event_rx) = broadcast::channel(16);
-    let (unsubscribe_tx, unsubscribe_rx) = broadcast::channel(16);
     let (_, message_rx) = mpsc::unbounded_channel();
-    let mut server = IpcServer {
-      abort_handle: task.abort_handle(),
-      message_rx,
-      _event_rx: event_rx,
-      event_tx,
-      event_sequence: 0,
-      _unsubscribe_rx: unsubscribe_rx,
-      unsubscribe_tx,
-    };
+    let mut server = IpcServer::new(task.abort_handle(), message_rx);
     let (response_tx, mut response_rx) = mpsc::unbounded_channel();
-    let (disconnect, _) = broadcast::channel(16);
+    let mut observed = 0;
     server
       .process_message(
-        "query windows".into(),
-        &response_tx,
-        &disconnect,
+        CommandRequest::new("query windows".into(), response_tx),
         &mut wm,
         &mut config,
+        |event, _, _| {
+          assert!(matches!(
+            event,
+            WmEvent::PauseChanged { is_paused: false }
+          ));
+          observed += 1;
+        },
       )
       .unwrap();
     let message = response_rx.recv().await.unwrap();
-    let ServerMessage::ClientResponse(response) =
-      serde_json::from_str(message.to_text().unwrap()).unwrap()
-    else {
+    let ServerMessage::ClientResponse(response) = message else {
       panic!("Missing snapshot")
     };
     let Some(ClientResponseData::Windows(snapshot)) = response.data else {
       panic!("Missing windows")
     };
     assert_eq!(snapshot.event_sequence, 1);
+    assert_eq!(observed, 1);
     assert_eq!(snapshot.windows.len(), 2);
     assert!(wm.event_rx.try_recv().is_err());
+  }
+
+  #[tokio::test]
+  async fn subscription_ack_precedes_events_and_unsubscribe_cancels_only_its_stream(
+  ) -> anyhow::Result<()> {
+    let (state, mut config, _, _, _, _) =
+      crate::layout_integration_tests::fixture();
+    let mut wm = crate::layout_integration_tests::manager(state);
+    let task = task::spawn(std::future::pending::<()>());
+    let (_, commands) = mpsc::unbounded_channel();
+    let mut server = IpcServer::new(task.abort_handle(), commands);
+    let mut subscribers = Vec::new();
+    for subscribe in ["sub -e pause_changed", "sub --events pause_changed"]
+    {
+      let (reply, mut outgoing) = mpsc::unbounded_channel();
+      server.process_message(
+        CommandRequest::new(subscribe.into(), reply),
+        &mut wm,
+        &mut config,
+        |_, _, _| {},
+      )?;
+      server.process_event(WmEvent::PauseChanged { is_paused: true });
+      let Some(ServerMessage::ClientResponse(response)) =
+        outgoing.recv().await
+      else {
+        anyhow::bail!(
+          "Expected subscription acknowledgement before events."
+        );
+      };
+      assert_eq!(response.client_message, subscribe);
+      let Some(ClientResponseData::EventSubscribe(data)) = response.data
+      else {
+        anyhow::bail!("Missing subscription identifier.");
+      };
+      subscribers.push((data.subscription_id, outgoing));
+    }
+
+    let (closed_id, mut closed) = subscribers.remove(0);
+    let (kept_id, mut kept) = subscribers.remove(0);
+    let (reply, mut response) = mpsc::unbounded_channel();
+    let cancel = format!("unsub --id {closed_id}");
+    server.process_message(
+      CommandRequest::new(cancel.clone(), reply),
+      &mut wm,
+      &mut config,
+      |_, _, _| {},
+    )?;
+    let Some(ServerMessage::ClientResponse(reply)) = response.recv().await
+    else {
+      anyhow::bail!("Expected unsubscribe response.");
+    };
+    assert!(reply.success);
+    assert_eq!(reply.client_message, cancel);
+    assert!(serde_json::to_value(reply)?["data"].is_null());
+
+    server.process_event(WmEvent::PauseChanged { is_paused: false });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+      // Events already queued before Unsub may still be read. New ones
+      // must only arrive on the remaining subscription.
+      while let Some(message) = closed.recv().await {
+        assert!(matches!(message, ServerMessage::EventSubscription(event) if event.sequence <= 2));
+      }
+      while let Some(ServerMessage::EventSubscription(event)) = kept.recv().await {
+        assert_eq!(event.subscription_id, kept_id);
+        if event.sequence == 3 {
+          return Ok(());
+        }
+      }
+      anyhow::bail!("Remaining subscription did not get new events.");
+    }).await??;
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn quoted_workspace_name_survives_legacy_text_requests(
+  ) -> anyhow::Result<()> {
+    use crate::traits::CommonGetters as _;
+
+    let (state, mut config, _, target, _, _) =
+      crate::layout_integration_tests::fixture();
+    let mut wm = crate::layout_integration_tests::manager(state);
+    let task = task::spawn(std::future::pending::<()>());
+    let (_, commands) = mpsc::unbounded_channel();
+    let mut server = IpcServer::new(task.abort_handle(), commands);
+    let mut settings = target.config();
+    let old_name = settings.name.clone();
+    settings.name = "Praca  O'Brien".into();
+    target.set_config(settings.clone());
+    config
+      .value
+      .workspaces
+      .iter_mut()
+      .filter(|workspace| workspace.name == old_name)
+      .for_each(|workspace| workspace.clone_from(&settings));
+    let message = r#"c focus --workspace "Praca  O'Brien""#;
+    let (reply, mut outgoing) = mpsc::unbounded_channel();
+    server.process_message(
+      CommandRequest::new(message.into(), reply),
+      &mut wm,
+      &mut config,
+      |_, _, _| {},
+    )?;
+    let Some(ServerMessage::ClientResponse(response)) =
+      outgoing.recv().await
+    else {
+      anyhow::bail!("Missing focus response.");
+    };
+    assert!(response.success, "{:?}", response.error);
+    assert_eq!(response.client_message, message);
+    assert_eq!(
+      wm.state
+        .focused_container()
+        .and_then(|item| item.workspace())
+        .unwrap()
+        .id(),
+      target.id()
+    );
+    Ok(())
   }
 
   /// Exercises the real socket handler with a fake WM responder.
@@ -770,14 +566,18 @@ mod connection_tests {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
       let (socket, peer) = listener.accept().await?;
-      IpcServer::handle_connection(socket, peer, tx).await
+      transport::handle_connection(socket, peer, tx).await
     });
     let (mut client, _) =
       tokio_tungstenite::connect_async(format!("ws://{address}")).await?;
     client.send(Message::Text(request.into())).await?;
-    let (_, responses, _) = rx.recv().await.context("Missing request")?;
+    let received = rx.recv().await.context("Missing request")?;
     if reply {
-      responses.send(Message::Text("{}".into()))?;
+      send_response(
+        received.message,
+        &received.response,
+        Ok(ClientResponseData::Paused(false)),
+      )?;
       client.next().await.context("Missing reply")??;
     }
     if graceful {

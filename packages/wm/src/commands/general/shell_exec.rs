@@ -127,28 +127,22 @@ fn split_command(command: &str) -> anyhow::Result<(String, String)> {
     return Ok((program.to_string(), args.trim().to_string()));
   }
 
-  let command_parts = command.split_whitespace().collect::<Vec<_>>();
-
   // The first part is the program name if it doesn't contain a slash or
   // backslash.
-  if let Some(first_part) = command_parts.first() {
-    if !first_part.contains(&['/', '\\'][..]) {
-      let args = command_parts[1..].join(" ");
-      return Ok(((*first_part).to_string(), args));
-    }
+  let (first, args) = command
+    .split_once(char::is_whitespace)
+    .unwrap_or((command, ""));
+  if !first.is_empty() && !first.contains(&['/', '\\'][..]) {
+    return Ok((first.to_owned(), args.trim().to_owned()));
   }
 
-  let mut cumulative_path = Vec::new();
-
   // Lastly, iterate over the command until a valid file path is found.
-  for (part_index, &part) in command_parts.iter().enumerate() {
-    cumulative_path.push(part);
-
-    if Path::new(&cumulative_path.join(" ")).is_file() {
-      return Ok((
-        cumulative_path.join(" "),
-        command_parts[part_index + 1..].join(" "),
-      ));
+  let mut remaining = command;
+  for part in command.split_whitespace() {
+    remaining = &remaining.trim_start()[part.len()..];
+    let path = &command[..command.len() - remaining.len()];
+    if Path::new(path).is_file() {
+      return Ok((path.to_owned(), remaining.trim().to_owned()));
     }
   }
 
@@ -183,5 +177,16 @@ mod tests {
     {
       assert!(split_command(command).is_err());
     }
+  }
+
+  #[test]
+  fn unquoted_program_keeps_the_quoted_arguments_unchanged(
+  ) -> anyhow::Result<()> {
+    let args = r#"--label "two  words" --other="""#;
+    let (program, parameters) =
+      split_command(&format!("demo.exe {args}"))?;
+    assert_eq!(program, "demo.exe");
+    assert_eq!(parameters, args);
+    Ok(())
   }
 }

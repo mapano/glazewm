@@ -10,6 +10,7 @@ mod staged_file;
 mod tiling_direction;
 mod utils;
 mod window_state;
+mod wire_args;
 mod wm_event;
 
 pub use active_drag::*;
@@ -24,4 +25,5 @@ pub use staged_file::*;
 pub use tiling_direction::*;
 pub use utils::*;
 pub use window_state::*;
+pub use wire_args::encode_ipc_args;
 pub use wm_event::*;

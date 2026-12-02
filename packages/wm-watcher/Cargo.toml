@@ -20,5 +20,9 @@ wm-common = { path = "../wm-common" }
 wm-ipc-client = { path = "../wm-ipc-client" }
 wm-platform = { path = "../wm-platform" }
 
+[dev-dependencies]
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+
 [lints]
 workspace = true

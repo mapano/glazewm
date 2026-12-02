@@ -86,6 +86,14 @@ pub enum ConfigCommand {
 }
 
 impl AppCommand {
+  /// Parses the textual local IPC request, including quoted arguments.
+  pub fn parse_ipc(text: &str) -> Result<Self, clap::Error> {
+    Self::try_parse_from(
+      iter::once(String::new())
+        .chain(crate::wire_args::decode(text, true)),
+    )
+  }
+
   /// Parses `AppCommand` from command line arguments.
   ///
   /// Defaults to `AppCommand::Start` if no arguments are provided.
@@ -314,7 +322,8 @@ impl<'de> Deserialize<'de> for InvokeCommand {
     // the binary name/path. When deserializing commands from the user
     // config, we therefore have to prepend an additional empty argument.
     let unparsed = String::deserialize(deserializer)?;
-    let unparsed_split = iter::once("").chain(unparsed.split_whitespace());
+    let unparsed_split = iter::once(String::new())
+      .chain(crate::wire_args::decode(&unparsed, false));
 
     InvokeCommand::try_parse_from(unparsed_split).map_err(|err| {
       // Format the error message and remove the "error: " prefix.

@@ -1,11 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-  dtos::ContainerDto,
-  parsed_config::{BindingModeConfig, ParsedConfig},
-  TilingDirection,
-};
+use crate::{dtos::ContainerDto, TilingDirection};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
@@ -16,7 +12,7 @@ use crate::{
 pub enum WmEvent {
   ApplicationExiting,
   BindingModesChanged {
-    new_binding_modes: Vec<BindingModeConfig>,
+    new_binding_modes: Vec<serde_json::Value>,
   },
   FocusChanged {
     focused_container: ContainerDto,
@@ -41,7 +37,7 @@ pub enum WmEvent {
   UserConfigChanged {
     config_path: String,
     config_string: String,
-    parsed_config: ParsedConfig,
+    parsed_config: serde_json::Value,
   },
   WindowManaged {
     managed_window: ContainerDto,

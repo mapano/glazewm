@@ -4,7 +4,7 @@
 // in release mode.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use anyhow::Context;
 use wm_common::{ClientResponseData, WindowsData};
@@ -43,7 +43,13 @@ async fn main() -> anyhow::Result<()> {
       if recovery_home.is_none() {
         recovery_home = query_home(&mut client).await;
       }
-      watch_managed_handles(&mut client, &mut recovery).await
+      watch_managed_handles(
+        &mut client,
+        &mut recovery,
+        fetch_snapshot,
+        Duration::from_millis(250),
+      )
+      .await
     }
     .await;
     match result {
@@ -104,19 +110,25 @@ async fn query_initial_windows(
     .await
     .context("Failed to send window query command.")?;
 
-  client
-    .client_response(query_message)
-    .await
-    .and_then(|response| match response.data {
-      Some(ClientResponseData::Windows(data)) => Some(data),
-      _ => None,
-    })
-    .context("Invalid data in windows query response.")
+  let response = client.receive_response(query_message).await?;
+  anyhow::ensure!(
+    response.success,
+    "Window query failed: {:?}",
+    response.error
+  );
+  match response.data {
+    Some(ClientResponseData::Windows(data)) => Ok(data),
+    _ => anyhow::bail!("Invalid data in windows query response."),
+  }
 }
 
-async fn watch_managed_handles(
+async fn watch_managed_handles<
+  F: Future<Output = anyhow::Result<WindowsData>>,
+>(
   client: &mut IpcClient,
   recovery: &mut RecoveryState,
+  snapshot: impl Fn() -> F,
+  retry_delay: Duration,
 ) -> anyhow::Result<()> {
   let subscription_message =
     "sub -e window_managed window_unmanaged application_exiting";
@@ -126,61 +138,87 @@ async fn watch_managed_handles(
     .await
     .context("Failed to send subscribe command to IPC server.")?;
 
-  let subscription_id = client
-    .client_response(subscription_message)
-    .await
-    .and_then(|response| match response.data {
-      Some(ClientResponseData::EventSubscribe(data)) => {
-        Some(data.subscription_id)
-      }
-      _ => None,
-    })
-    .context("No subscription ID in watcher event subscription.")?;
+  let subscribed = client.receive_response(subscription_message).await?;
+  anyhow::ensure!(
+    subscribed.success,
+    "Watcher subscription failed: {:?}",
+    subscribed.error
+  );
+  let Some(ClientResponseData::EventSubscribe(subscription)) =
+    subscribed.data
+  else {
+    anyhow::bail!("No subscription ID in watcher event subscription.");
+  };
 
   // Subscribe first, then obtain the snapshot on a separate connection.
   // The event connection retains updates arriving during the query.
-  let mut needs_snapshot = !refresh_snapshot(recovery).await;
+  let mut retry_at =
+    refresh_snapshot(recovery, &snapshot, retry_delay).await;
 
   loop {
-    let message = client
-      .event_subscription(&subscription_id)
-      .await
-      .context("IPC connection closed unexpectedly.")?;
-    if !message.success || message.data.is_none() {
-      tracing::warn!(error = ?message.error, "Watcher resynchronizing after event gap");
-      needs_snapshot = !refresh_snapshot(recovery).await;
-      continue;
-    }
-    if let Some(event) = message.data {
-      if recovery.apply(message.sequence, event) {
-        return Ok(());
+    let message = tokio::select! {
+      event = client.receive_event(&subscription.subscription_id) => {
+        event?.context("IPC connection closed unexpectedly.")?
       }
-      if needs_snapshot {
-        needs_snapshot = !refresh_snapshot(recovery).await;
+      () = async {
+        if let Some(at) = retry_at {
+          tokio::time::sleep_until(at).await;
+        } else {
+          std::future::pending::<()>().await;
+        }
+      } => {
+        retry_at = refresh_snapshot(recovery, &snapshot, retry_delay).await;
+        continue;
+      }
+    };
+    match (message.success, message.data) {
+      (true, Some(event)) => {
+        if recovery.apply(message.sequence, event) {
+          return Ok(());
+        }
+      }
+      _ => {
+        tracing::warn!(error = ?message.error, "Watcher resynchronizing after event gap");
+        if retry_at.is_none() {
+          retry_at =
+            refresh_snapshot(recovery, &snapshot, retry_delay).await;
+        }
       }
     }
   }
 }
 
-async fn refresh_snapshot(recovery: &mut RecoveryState) -> bool {
-  let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
-    let mut query_client = IpcClient::connect().await?;
-    query_initial_windows(&mut query_client).await
-  })
-  .await;
+async fn fetch_snapshot() -> anyhow::Result<WindowsData> {
+  let mut client = IpcClient::connect().await?;
+  query_initial_windows(&mut client).await
+}
+
+async fn refresh_snapshot<
+  F: Future<Output = anyhow::Result<WindowsData>>,
+>(
+  recovery: &mut RecoveryState,
+  snapshot: &impl Fn() -> F,
+  retry_delay: Duration,
+) -> Option<tokio::time::Instant> {
+  let snapshot =
+    tokio::time::timeout(Duration::from_secs(1), snapshot()).await;
   match snapshot {
     Ok(Ok(snapshot)) => {
-      recovery.replace(snapshot);
-      true
+      if recovery.replace(snapshot) {
+        return None;
+      }
+      tracing::warn!(
+        "Watcher received a snapshot older than its latest event"
+      );
     }
     failure => {
       tracing::warn!(
         ?failure,
         "Watcher snapshot unavailable; keeping event stream open"
       );
-      false
     }
   }
+  Some(tokio::time::Instant::now() + retry_delay)
 }
 
 #[cfg(test)]
@@ -270,7 +308,7 @@ mod tests {
       },
     );
     assert_eq!(state.handles, [(104, 104)].into());
-    assert!(!state.apply(25, WmEvent::ApplicationExiting));
+    assert!(state.apply(25, WmEvent::ApplicationExiting));
     assert!(state.apply(31, WmEvent::ApplicationExiting));
   }
 
@@ -306,5 +344,164 @@ mod tests {
       },
     );
     assert!(state.handles.is_empty());
+  }
+
+  #[test]
+  fn older_unnumbered_events_apply_in_arrival_order() {
+    let mut state = RecoveryState::default();
+    assert!(state.replace(WindowsData {
+      windows: vec![window(101)],
+      event_sequence: 0
+    }));
+    assert!(!state.apply(
+      0,
+      WmEvent::WindowManaged {
+        managed_window: window(103)
+      }
+    ));
+    assert!(!state.apply(
+      0,
+      WmEvent::WindowUnmanaged {
+        unmanaged_id: format!("{:032x}", 101).parse().unwrap(),
+        unmanaged_handle: 101
+      }
+    ));
+    assert_eq!(state.handles, [(103, 103)].into());
+    assert!(state.apply(0, WmEvent::ApplicationExiting));
+    assert!(state.replace(WindowsData {
+      windows: vec![window(104)],
+      event_sequence: 20
+    }));
+    assert!(!state.replace(WindowsData {
+      windows: vec![window(101)],
+      event_sequence: 19
+    }));
+    assert_eq!(state.handles, [(104, 104)].into());
+  }
+
+  #[tokio::test]
+  async fn gap_retries_snapshot_without_another_event_and_then_ignores_buffered_deltas(
+  ) -> anyhow::Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    async fn reply_to_snapshot(
+      listener: &TcpListener,
+      data: Option<WindowsData>,
+    ) -> anyhow::Result<()> {
+      let (stream, _) = listener.accept().await?;
+      let mut socket = accept_async(stream).await?;
+      assert_eq!(
+        socket
+          .next()
+          .await
+          .context("Missing snapshot request.")??
+          .to_text()?,
+        "query windows"
+      );
+      socket.send(Message::Text(json!({
+        "messageType": "client_response", "clientMessage": "query windows",
+        "success": data.is_some(), "data": data
+      }).to_string().into())).await?;
+      Ok(())
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let id = "00000000-0000-0000-0000-000000000042";
+    let server = async {
+      let (stream, _) = listener.accept().await?;
+      let mut events = accept_async(stream).await?;
+      let request =
+        events.next().await.context("Missing subscription.")??;
+      assert_eq!(
+        request.to_text()?,
+        "sub -e window_managed window_unmanaged application_exiting"
+      );
+      events.send(Message::Text(json!({
+        "messageType": "client_response", "clientMessage": request.to_text()?,
+        "success": true, "data": {"subscriptionId": id}
+      }).to_string().into())).await?;
+      reply_to_snapshot(
+        &listener,
+        Some(WindowsData {
+          event_sequence: 10,
+          windows: vec![window(101)],
+        }),
+      )
+      .await?;
+      events
+        .send(Message::Text(
+          json!({
+            "messageType": "event_subscription", "subscriptionId": id,
+            "success": false, "error": "Event stream lagged"
+          })
+          .to_string()
+          .into(),
+        ))
+        .await?;
+      reply_to_snapshot(&listener, None).await?;
+
+      // The event socket stays quiet. Only the watcher's retry can open
+      // the next request.
+      reply_to_snapshot(
+        &listener,
+        Some(WindowsData {
+          event_sequence: 30,
+          windows: vec![window(104)],
+        }),
+      )
+      .await?;
+      for (sequence, data) in [
+        (
+          29,
+          WmEvent::WindowManaged {
+            managed_window: window(101),
+          },
+        ),
+        (
+          31,
+          WmEvent::WindowManaged {
+            managed_window: window(105),
+          },
+        ),
+        (32, WmEvent::ApplicationExiting),
+      ] {
+        events
+          .send(Message::Text(
+            json!({
+              "messageType": "event_subscription", "subscriptionId": id,
+              "success": true, "sequence": sequence, "data": data
+            })
+            .to_string()
+            .into(),
+          ))
+          .await?;
+      }
+      anyhow::Ok(())
+    };
+    let watcher = async {
+      let mut events = IpcClient::connect_at(address).await?;
+      let mut recovered = RecoveryState::default();
+      watch_managed_handles(
+        &mut events,
+        &mut recovered,
+        || async {
+          let mut query = IpcClient::connect_at(address).await?;
+          query_initial_windows(&mut query).await
+        },
+        Duration::from_millis(10),
+      )
+      .await?;
+      assert_eq!(recovered.handles, [(104, 104), (105, 105)].into());
+      anyhow::Ok(())
+    };
+    timeout(Duration::from_secs(5), async {
+      tokio::try_join!(server, watcher)
+    })
+    .await??;
+    Ok(())
   }
 }

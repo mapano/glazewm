@@ -93,7 +93,7 @@ pub fn reload_config(
       .context("Invalid config path.")?
       .to_string(),
     config_string: config.value_str.clone(),
-    parsed_config: config.value.clone(),
+    parsed_config: serde_json::to_value(&config.value)?,
   });
 
   // Run config reload commands.

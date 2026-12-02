@@ -291,19 +291,18 @@ async fn start_wm(
           wm.cleanup_invalid_windows(&mut config)
         }
       },
-      Some((
-        message,
-        response_tx,
-        disconnection_tx
-      )) = ipc_server.message_rx.recv() => {
-        tracing::info!("Received IPC message: {:?}", message);
+      Some(request) = ipc_server.message_rx.recv() => {
+        tracing::info!("Received IPC message: {:?}", request.message);
 
         if let Err(err) = ipc_server.process_message(
-          message,
-          &response_tx,
-          &disconnection_tx,
+          request,
           &mut wm,
           &mut config,
+          |event, state, config| {
+            if let Err(error) = update_listeners(event, state, config, &mut keybinding_listener, &mut mouse_listener) {
+              tracing::warn!(%error, "Could not update listeners for a queued WM event");
+            }
+          },
         ) {
           tracing::error!("{:?}", err);
         }
@@ -313,35 +312,10 @@ async fn start_wm(
       Some(wm_event) = wm.event_rx.recv() => {
         tracing::debug!("Received WM event: {:?}", wm_event);
 
-        // Update keybinding and mouse listeners on config changes.
-        if matches!(
-          wm_event,
-          WmEvent::UserConfigChanged { .. }
-            | WmEvent::BindingModesChanged { .. }
-            | WmEvent::PauseChanged { .. }
-        ) {
-          keybinding_listener.update(
-            &config
-              .active_keybinding_configs(&wm.state.binding_modes, wm.state.is_paused)
-              .flat_map(|kb| kb.bindings)
-              .collect::<Vec<_>>(),
-          );
+        let result = update_listeners(&wm_event, &wm.state, &config, &mut keybinding_listener, &mut mouse_listener);
+        ipc_server.process_event(wm_event);
 
-          mouse_listener.set_enabled_events(
-            if config.value.general.focus_follows_cursor {
-              &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
-            } else {
-              &[MouseEventKind::LeftButtonUp]
-            },
-          )?;
-          mouse_listener.enable(!wm.state.is_paused)?;
-        }
-
-        if let Err(err) = ipc_server.process_event(wm_event) {
-          tracing::error!("{:?}", err);
-        }
-
-        Ok(())
+        result
       },
       Some(()) = tray.config_reload_rx.recv() => {
         wm.process_commands(
@@ -368,6 +342,37 @@ async fn start_wm(
   drop(window_listener);
   wm.cleanup(&mut config, &mut ipc_server);
 
+  Ok(())
+}
+
+fn update_listeners(
+  event: &WmEvent,
+  state: &crate::wm_state::WmState,
+  config: &UserConfig,
+  keybindings: &mut KeybindingListener,
+  mouse: &mut MouseListener,
+) -> anyhow::Result<()> {
+  if matches!(
+    event,
+    WmEvent::UserConfigChanged { .. }
+      | WmEvent::BindingModesChanged { .. }
+      | WmEvent::PauseChanged { .. }
+  ) {
+    keybindings.update(
+      &config
+        .active_keybinding_configs(&state.binding_modes, state.is_paused)
+        .flat_map(|entry| entry.bindings)
+        .collect::<Vec<_>>(),
+    );
+    mouse.set_enabled_events(
+      if config.value.general.focus_follows_cursor {
+        &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
+      } else {
+        &[MouseEventKind::LeftButtonUp]
+      },
+    )?;
+    mouse.enable(!state.is_paused)?;
+  }
   Ok(())
 }
 

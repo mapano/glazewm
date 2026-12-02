@@ -4,11 +4,11 @@ use std::{
 };
 
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 use wm_common::WmEvent;
 
-use super::IpcServer;
+use super::{CommandRequest, IpcServer};
 use crate::{
   commands::general::retry_pending_sync,
   layout_integration_tests::{fixture, manager},
@@ -56,17 +56,7 @@ impl Drop for TestConfig {
 fn server() -> IpcServer {
   let task = tokio::spawn(std::future::pending::<()>());
   let (_, message_rx) = mpsc::unbounded_channel();
-  let (event_tx, event_rx) = broadcast::channel(16);
-  let (unsubscribe_tx, unsubscribe_rx) = broadcast::channel(16);
-  IpcServer {
-    abort_handle: task.abort_handle(),
-    message_rx,
-    _event_rx: event_rx,
-    event_tx,
-    event_sequence: 0,
-    _unsubscribe_rx: unsubscribe_rx,
-    unsubscribe_tx,
-  }
+  IpcServer::new(task.abort_handle(), message_rx)
 }
 
 fn request(
@@ -76,12 +66,16 @@ fn request(
   message: &str,
 ) -> Value {
   let (response_tx, mut response_rx) = mpsc::unbounded_channel();
-  let (disconnect, _) = broadcast::channel(16);
   server
-    .process_message(message.into(), &response_tx, &disconnect, wm, config)
+    .process_message(
+      CommandRequest::new(message.into(), response_tx),
+      wm,
+      config,
+      |_, _, _| {},
+    )
     .unwrap();
   let response = response_rx.try_recv().unwrap();
-  serde_json::from_str(response.to_text().unwrap()).unwrap()
+  serde_json::to_value(response).unwrap()
 }
 
 #[tokio::test]

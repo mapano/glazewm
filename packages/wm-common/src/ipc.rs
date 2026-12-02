@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{BindingModeConfig, ContainerDto, TilingDirection, WmEvent};
+use crate::{ContainerDto, TilingDirection, WmEvent};
 
 pub const DEFAULT_IPC_PORT: u32 = 6123;
 
@@ -49,7 +49,9 @@ pub struct AppMetadataData {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindingModesData {
-  pub binding_modes: Vec<BindingModeConfig>,
+  /// Configuration is transmitted in its output format, with already
+  /// parsed commands. Preserve it as JSON when reading it from the wire.
+  pub binding_modes: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -177,6 +179,46 @@ mod tests {
     };
     assert_eq!(event.sequence, 0);
     assert!(matches!(event.data, Some(WmEvent::ApplicationExiting)));
+    Ok(())
+  }
+
+  #[test]
+  fn older_config_events_and_binding_mode_responses_keep_their_nested_json(
+  ) -> anyhow::Result<()> {
+    let mode = json!({
+      "name": "resize mode",
+      "displayName": "Resize",
+      "keybindings": [{
+        "bindings": ["alt+r"],
+        "commands": [{"Resize": {"width": "+2%", "height": null}}, "WmRedraw"]
+      }]
+    });
+    for data in [
+      json!({"eventType": "binding_modes_changed", "newBindingModes": [mode.clone()]}),
+      json!({
+        "eventType": "user_config_changed",
+        "configPath": "C:\\profile\\config.yaml",
+        "configString": "general: {}",
+        "parsedConfig": {"bindingModes": [mode.clone()], "general": {"hideMethod": "cloak"}}
+      }),
+    ] {
+      let wire = json!({
+        "messageType": "event_subscription",
+        "subscriptionId": "00000000-0000-0000-0000-000000000042",
+        "success": true, "data": data
+      });
+      let event: ServerMessage = from_value(wire)?;
+      assert_eq!(to_value(event)?["data"], data);
+    }
+    let data = json!({ "bindingModes": [mode] });
+    let reply: ServerMessage = from_value(json!({
+      "messageType": "client_response", "clientMessage": "q binding-modes",
+      "success": true, "data": data
+    }))?;
+    assert!(
+      matches!(&reply, ServerMessage::ClientResponse(response) if matches!(response.data, Some(ClientResponseData::BindingModes(_))))
+    );
+    assert_eq!(to_value(reply)?["data"], data);
     Ok(())
   }
 }
