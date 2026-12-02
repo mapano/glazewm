@@ -637,7 +637,12 @@ impl WindowManager {
     config: &mut UserConfig,
   ) -> anyhow::Result<()> {
     // No-op if WM is currently paused.
-    if state.is_paused && *command != InvokeCommand::WmTogglePause {
+    if state.is_paused
+      && !matches!(
+        command,
+        InvokeCommand::WmTogglePause | InvokeCommand::WmReloadConfig
+      )
+    {
       return Ok(());
     }
 
@@ -1318,7 +1323,7 @@ impl WindowManager {
         }
         if !state.is_paused {
           state.layout_memory.sync_tasks = Default::default();
-          state.pending_sync.clear();
+          state.pending_sync.reset_after_pause();
           state
             .pending_sync
             .queue_container_to_redraw(state.root_container.clone());
@@ -1364,6 +1369,34 @@ impl WindowManager {
         }
         Ok(())
       }
+    }
+  }
+
+  #[cfg(target_os = "windows")]
+  pub(crate) fn apply_deferred_reload_commands(
+    &mut self,
+    config: &mut UserConfig,
+  ) {
+    if self.state.is_paused
+      || self.state.game_desktop.suspended
+      || !self.state.pending_sync.has_reload_commands()
+    {
+      return;
+    }
+    let result = self.transaction(
+      config,
+      "deferred reload commands".into(),
+      |wm, config| {
+        crate::commands::general::run_deferred_reload_commands(
+          &mut wm.state,
+          config,
+        )
+      },
+    );
+    if let Err(error) = result {
+      self.state.pending_sync.take_reload_commands();
+      self.state.layout_memory.error =
+        Some(format!("Deferred reload commands failed: {error:#}"));
     }
   }
 

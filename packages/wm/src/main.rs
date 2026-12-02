@@ -249,6 +249,8 @@ async fn start_wm(
         if let Err(error) = crate::game_desktop::poll(&mut wm.state, &mut config) {
           wm.state.game_desktop.report(&error);
         }
+        #[cfg(target_os = "windows")]
+        wm.apply_deferred_reload_commands(&mut config);
         Ok(())
       },
       _ = signal::ctrl_c() => {
@@ -311,11 +313,6 @@ async fn start_wm(
       Some(wm_event) = wm.event_rx.recv() => {
         tracing::debug!("Received WM event: {:?}", wm_event);
 
-        // Disable mouse listener when the WM is paused.
-        if let WmEvent::PauseChanged { is_paused } = wm_event {
-          let _ = mouse_listener.enable(!is_paused);
-        }
-
         // Update keybinding and mouse listeners on config changes.
         if matches!(
           wm_event,
@@ -337,6 +334,7 @@ async fn start_wm(
               &[MouseEventKind::LeftButtonUp]
             },
           )?;
+          mouse_listener.enable(!wm.state.is_paused)?;
         }
 
         if let Err(err) = ipc_server.process_event(wm_event) {

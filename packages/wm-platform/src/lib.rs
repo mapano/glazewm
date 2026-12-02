@@ -51,6 +51,63 @@ pub fn replace_file(
   Ok(())
 }
 
+/// Serializes configuration edits targeting the same file in this Windows
+/// session.
+#[cfg(target_os = "windows")]
+pub fn with_file_edit_lock<T>(
+  path: &std::path::Path,
+  edit: impl FnOnce() -> T,
+) -> crate::Result<T> {
+  use std::hash::{DefaultHasher, Hash, Hasher};
+
+  use windows::{
+    core::PCWSTR,
+    Win32::{
+      Foundation::{
+        CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+      },
+      System::Threading::{
+        CreateMutexW, ReleaseMutex, WaitForSingleObject,
+      },
+    },
+  };
+
+  struct Lock {
+    handle: HANDLE,
+    acquired: bool,
+  }
+  impl Drop for Lock {
+    fn drop(&mut self) {
+      unsafe {
+        if self.acquired {
+          let _ = ReleaseMutex(self.handle);
+        }
+        let _ = CloseHandle(self.handle);
+      }
+    }
+  }
+  let mut key = DefaultHasher::new();
+  path.hash(&mut key);
+  let name = format!("Local\\GlazeWM.ConfigEdit.{:016x}", key.finish())
+    .encode_utf16()
+    .chain(Some(0))
+    .collect::<Vec<_>>();
+  let mut lock = Lock {
+    handle: unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr()))? },
+    acquired: false,
+  };
+  match unsafe { WaitForSingleObject(lock.handle, 5_000) } {
+    WAIT_OBJECT_0 | WAIT_ABANDONED => lock.acquired = true,
+    WAIT_TIMEOUT => {
+      return Err(crate::Error::Platform(
+        "Another configuration edit is still in progress.".into(),
+      ))
+    }
+    _ => return Err(windows::core::Error::from_win32().into()),
+  }
+  Ok(edit())
+}
+
 mod dispatcher;
 #[cfg(target_os = "windows")]
 mod drop_preview;

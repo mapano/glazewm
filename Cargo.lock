@@ -3418,13 +3418,17 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "serde",
  "serde_json",
+ "serde_yaml",
  "tauri-winres",
  "tokio",
  "tokio-tungstenite",
+ "unsafe-libyaml",
  "uuid",
  "wm-common",
  "wm-ipc-client",
+ "wm-platform",
 ]
 
 [[package]]
@@ -3436,6 +3440,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tracing",
  "uuid",
  "wm-platform",

@@ -13,6 +13,14 @@ const VERSION: &str = env!("VERSION_NUMBER");
 #[derive(Clone, Debug, Parser)]
 #[clap(name = "glazewm", author, version = VERSION, about, long_about = None)]
 pub enum AppCommand {
+  /// Reads or updates a local configuration file without starting the WM.
+  Config {
+    #[clap(long, value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    #[clap(subcommand)]
+    command: ConfigCommand,
+  },
+
   /// Starts the window manager.
   Start {
     /// Custom path to user config file.
@@ -63,6 +71,17 @@ pub enum AppCommand {
     /// Subscription ID to unsubscribe from.
     #[clap(long = "id")]
     subscription_id: Uuid,
+  },
+}
+
+#[derive(Clone, Debug, Parser)]
+pub enum ConfigCommand {
+  /// Validates the YAML and returns the game assignments.
+  Inspect,
+  /// Applies an edit described by a JSON file.
+  Apply {
+    #[clap(long, value_hint = clap::ValueHint::FilePath)]
+    edit: PathBuf,
   },
 }
 

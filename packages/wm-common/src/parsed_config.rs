@@ -191,6 +191,19 @@ impl Default for GameDesktopConfig {
   }
 }
 
+/// Removes the optional executable suffix used by Windows process names.
+#[must_use]
+pub fn game_process_name(name: &str) -> &str {
+  let mut name = name.trim();
+  while let Some((base, extension)) = name.rsplit_once('.') {
+    if !extension.eq_ignore_ascii_case("exe") {
+      break;
+    }
+    name = base;
+  }
+  name
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct WorkspaceSwitchAnimationConfig {

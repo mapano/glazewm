@@ -1,10 +1,12 @@
 mod active_drag;
 mod app_command;
+mod config_document;
 mod display_state;
 mod dtos;
 mod hide_corner;
 mod ipc;
 mod parsed_config;
+mod staged_file;
 mod tiling_direction;
 mod utils;
 mod window_state;
@@ -12,11 +14,13 @@ mod wm_event;
 
 pub use active_drag::*;
 pub use app_command::*;
+pub use config_document::*;
 pub use display_state::*;
 pub use dtos::*;
 pub use hide_corner::*;
 pub use ipc::*;
 pub use parsed_config::*;
+pub use staged_file::*;
 pub use tiling_direction::*;
 pub use utils::*;
 pub use window_state::*;

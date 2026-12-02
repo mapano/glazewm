@@ -654,7 +654,11 @@ impl WmState {
     #[cfg(all(target_os = "windows", not(test)))]
     self.update_recovery_tag(&event);
     if self.has_initialized
-      && (!self.is_paused || matches!(event, WmEvent::PauseChanged { .. }))
+      && (!self.is_paused
+        || matches!(
+          event,
+          WmEvent::PauseChanged { .. } | WmEvent::UserConfigChanged { .. }
+        ))
     {
       if let Err(err) = self.event_tx.send(event) {
         warn!("Failed to send event: {}", err);

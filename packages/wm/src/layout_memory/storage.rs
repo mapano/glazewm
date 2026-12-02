@@ -1,12 +1,12 @@
 //! Reads and atomically replaces a layout file and its backup.
 use std::{
-  fs::{self, File, OpenOptions},
+  fs::File,
   io::{self, Read},
-  path::{Path, PathBuf},
+  path::Path,
 };
 
-use anyhow::{ensure, Context};
-use uuid::Uuid;
+use anyhow::ensure;
+use wm_common::{replace_staged_file, StagedFile};
 
 use super::schema::LayoutSnapshot;
 
@@ -40,17 +40,7 @@ pub fn write_snapshot(
   path: &Path,
   snapshot: &LayoutSnapshot,
 ) -> anyhow::Result<()> {
-  #[cfg(target_os = "windows")]
-  let replace = |source: &Path, destination: &Path| {
-    wm_platform::replace_file(source, destination)?;
-    Ok(())
-  };
-  #[cfg(not(target_os = "windows"))]
-  let replace = |source: &Path, destination: &Path| {
-    fs::rename(source, destination)?;
-    Ok(())
-  };
-  write_with(path, snapshot, replace)
+  write_with(path, snapshot, replace_staged_file)
 }
 
 /// Places a staged backup first so failure leaves the main file intact.
@@ -78,49 +68,12 @@ fn write_with(
         Ok(())
       })?;
       drop(previous);
-      replace(&staged_backup.path, &backup)?;
+      replace(staged_backup.path(), &backup)?;
     }
     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
     Err(error) => return Err(error.into()),
   }
-  replace(&staged.path, path)
-}
-
-/// Owns an adjacent temporary file and removes it if replacement fails.
-struct StagedFile {
-  path: PathBuf,
-}
-
-impl StagedFile {
-  /// Closes the flushed file before it can be renamed.
-  fn create(
-    destination: &Path,
-    write: impl FnOnce(&mut File) -> anyhow::Result<()>,
-  ) -> anyhow::Result<Self> {
-    let mut name = destination
-      .file_name()
-      .context("Missing layout file name.")?
-      .to_owned();
-    name.push(format!(".{}.tmp", Uuid::new_v4()));
-    let path = destination.with_file_name(name);
-    let file = OpenOptions::new()
-      .write(true)
-      .create_new(true)
-      .open(&path)?;
-    let staged = Self { path };
-    {
-      let mut file = file;
-      write(&mut file)?;
-      file.sync_all()?;
-    }
-    Ok(staged)
-  }
-}
-
-impl Drop for StagedFile {
-  fn drop(&mut self) {
-    let _ = fs::remove_file(&self.path);
-  }
+  replace(staged.path(), path)
 }
 
 #[cfg(test)]

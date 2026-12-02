@@ -12,6 +12,8 @@ use crate::{
 pub struct PendingSync {
   reload_resets: HashMap<Uuid, ReloadReset>,
   deferred_reload_commands: Vec<wm_common::InvokeCommand>,
+  #[cfg(target_os = "windows")]
+  pub reclassify_games: bool,
   windows_to_minimize: HashMap<Uuid, crate::models::WindowContainer>,
   /// Containers (and their descendants) that have a pending redraw.
   containers_to_redraw: HashMap<Uuid, Container>,
@@ -75,9 +77,15 @@ impl PendingSync {
       || self.needs_cursor_jump
   }
 
+  #[cfg(test)]
   pub fn clear(&mut self) -> &mut Self {
     self.reload_resets.clear();
     self.deferred_reload_commands.clear();
+    self.reset_after_pause()
+  }
+
+  /// Discards stale desktop activity and keeps work accepted by reload.
+  pub fn reset_after_pause(&mut self) -> &mut Self {
     self.windows_to_minimize.clear();
     self.containers_to_redraw.clear();
     self.workspaces_to_reorder.clear();
@@ -114,6 +122,11 @@ impl PendingSync {
 
   pub fn take_reload_commands(&mut self) -> Vec<wm_common::InvokeCommand> {
     std::mem::take(&mut self.deferred_reload_commands)
+  }
+
+  #[cfg(target_os = "windows")]
+  pub fn has_reload_commands(&self) -> bool {
+    !self.deferred_reload_commands.is_empty()
   }
 
   pub fn queue_container_to_redraw<T>(&mut self, container: T) -> &mut Self

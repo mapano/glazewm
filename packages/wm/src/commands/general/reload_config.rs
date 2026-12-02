@@ -17,8 +17,6 @@ pub fn reload_config(
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
-  info!("Config reloaded.");
-
   // Keep reference to old config for comparison.
   #[cfg(target_os = "windows")]
   let old_config = config.value.clone();
@@ -105,23 +103,17 @@ pub fn reload_config(
   run_deferred_reload_commands(state, config)?;
 
   #[cfg(target_os = "windows")]
-  if old_config.general.game_desktop.game_processes
-    != config.value.general.game_desktop.game_processes
+  if old_config.general.game_desktop.enabled
+    != config.value.general.game_desktop.enabled
+    || old_config.general.game_desktop.game_processes
+      != config.value.general.game_desktop.game_processes
   {
-    // The selected app can already be fullscreen behind the assignment
-    // dialog. Reclassify once rather than waiting for another focus event.
-    for window in state.dispatcher.visible_windows()? {
-      if let Err(error) =
-        crate::game_desktop::route_window(&window, state, config)
-      {
-        warn!(
-          ?error,
-          "Could not reclassify application after config reload"
-        );
-      }
-    }
+    // Enumerate and route native windows only after a successful commit.
+    state.pending_sync.reclassify_games =
+      config.value.general.game_desktop.enabled;
   }
 
+  info!("Config reloaded.");
   Ok(())
 }
 
@@ -278,9 +270,219 @@ fn update_window_effects(
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-  use wm_common::{HideMethod, InvokeCommand};
+  use std::{fs, path::PathBuf};
+
+  use wm_common::{HideMethod, InvokeCommand, WindowRuleEvent};
 
   use super::*;
+  use crate::{
+    layout_integration_tests::{fixture, manager},
+    layout_memory::LayoutSnapshot,
+  };
+
+  const WORKSPACES: &str = "workspaces:\n  - name: '1'\n  - name: '2'\n";
+
+  struct Profile(PathBuf);
+
+  impl Profile {
+    fn new() -> Self {
+      Self(
+        std::env::temp_dir()
+          .join(format!("glazewm-reload-{}.yaml", uuid::Uuid::new_v4())),
+      )
+    }
+
+    fn write(&self, text: &str) {
+      fs::write(&self.0, text).unwrap();
+    }
+  }
+
+  impl Drop for Profile {
+    fn drop(&mut self) {
+      let _ = fs::remove_file(&self.0);
+    }
+  }
+
+  #[test]
+  fn older_config_keeps_rule_order_and_default_game_settings() {
+    let profile = Profile::new();
+    profile.write(&format!(
+      r#"
+general:
+  window_animations: true
+  hide_method: hide
+{WORKSPACES}window_rules:
+  - commands: ['move --workspace 2', 'set-floating']
+    match: [{{window_title: {{equals: A}}}}]
+  - commands: ['move --workspace 1']
+    match:
+      - window_title: {{regex: '^A$'}}
+  - commands: ['ignore']
+    match:
+      - window_title: {{equals: blocked}}
+"#
+    ));
+    let config = UserConfig::new(Some(profile.0.clone())).unwrap();
+    let (_, _, _, _, a, _) = fixture();
+    let a: crate::models::WindowContainer = a.into();
+    let properties = a.native_properties();
+    assert!(!config.value.general.game_desktop.enabled);
+    assert!(config.value.general.game_desktop.game_processes.is_empty());
+    assert_eq!(config.value.general.hide_method, HideMethod::Hide);
+    assert_eq!(
+      config
+        .initial_workspace_name_for_window(&properties)
+        .as_deref(),
+      Some("2")
+    );
+    let matching =
+      config.pending_window_rules(&a, &WindowRuleEvent::Manage);
+    assert_eq!(matching, config.value.window_rules[..2]);
+    assert!(!config.ignores_on_manage(&properties));
+    let mut blocked = properties;
+    blocked.title = "blocked".into();
+    assert!(config.ignores_on_manage(&blocked));
+  }
+
+  #[test]
+  fn missing_or_invalid_reload_keeps_live_settings_without_creating_sample(
+  ) {
+    let (mut state, _, _, _, a, _) = fixture();
+    state.test_finish_initialization();
+    let profile = Profile::new();
+    let good = format!("general: {{hide_method: hide}}\n{WORKSPACES}");
+    profile.write(&good);
+    let mut config = UserConfig::new(Some(profile.0.clone())).unwrap();
+    let mut wm = manager(state);
+    let before = LayoutSnapshot::capture(&wm.state);
+    fs::remove_file(&profile.0).unwrap();
+    let commands = vec![InvokeCommand::WmReloadConfig];
+    assert!(wm
+      .process_commands(&commands, Some(a.id()), &mut config)
+      .is_err());
+    assert!(!profile.0.exists());
+    for bad in [
+      "workspaces: [".to_owned(),
+      format!("{WORKSPACES}window_rules:\n  - commands: ['move --workspace nowhere']\n    match: []\n"),
+      format!("general: {{game_desktop: {{work_desktop: invalid}}}}\n{WORKSPACES}"),
+      format!("general: {{config_reload_commands: [wm-reload-config]}}\n{WORKSPACES}"),
+    ] {
+      profile.write(&bad);
+      assert!(wm.process_commands(&commands, Some(a.id()), &mut config).is_err());
+      assert_eq!(fs::read_to_string(&profile.0).unwrap(), bad);
+      assert_eq!(config.value_str, good);
+      assert_eq!(config.value.general.hide_method, HideMethod::Hide);
+      assert_eq!(LayoutSnapshot::capture(&wm.state), before);
+      assert_eq!(wm.state.test_platform_sync.attempts, 0);
+      assert!(wm.event_rx.try_recv().is_err());
+    }
+  }
+
+  #[test]
+  fn rejected_reload_restores_the_rule_cache_workspaces_and_pending_work()
+  {
+    let (mut state, _, one, _, a, _) = fixture();
+    state.test_finish_initialization();
+    let profile = Profile::new();
+    let good = format!("{WORKSPACES}window_rules:\n  - commands: ['move --workspace 2']\n    match: [{{window_title: {{equals: A}}}}]\n");
+    profile.write(&good);
+    let mut config = UserConfig::new(Some(profile.0.clone())).unwrap();
+    let previous = one.config();
+    let mut wm = manager(state);
+    let original = LayoutSnapshot::capture(&wm.state);
+    profile.write("workspaces:\n  - name: '1'\n    display_name: Changed\n  - name: '2'\ngeneral:\n  hide_method: hide\n  config_reload_commands: ['wm-layout-restore']\nwindow_rules:\n  - commands: ['move --workspace 1']\n    match: [{window_title: {equals: A}}]\n");
+    let error = wm
+      .process_commands(
+        &vec![InvokeCommand::WmReloadConfig],
+        Some(a.id()),
+        &mut config,
+      )
+      .unwrap_err();
+    assert!(
+      format!("{error:#}").contains("Layout restoration is disabled")
+    );
+    assert_eq!(config.value_str, good);
+    assert_eq!(one.config(), previous);
+    assert_eq!(
+      config
+        .initial_workspace_name_for_window(&a.native_properties())
+        .as_deref(),
+      Some("2")
+    );
+    assert_eq!(LayoutSnapshot::capture(&wm.state), original);
+    assert!(!wm.state.has_pending_platform_sync());
+    assert!(wm.event_rx.try_recv().is_err());
+  }
+
+  #[test]
+  fn native_failure_after_reload_keeps_the_new_configuration_and_reports_pending_sync(
+  ) {
+    let (mut state, _, _, _, a, _) = fixture();
+    state.test_finish_initialization();
+    state.test_platform_sync.failure = Some("native sync failed".into());
+    let profile = Profile::new();
+    profile.write(WORKSPACES);
+    let mut config = UserConfig::new(Some(profile.0.clone())).unwrap();
+    let mut wm = manager(state);
+    let updated = format!("general:\n  hide_method: hide\n  game_desktop: {{enabled: true, game_processes: [MyGame]}}\n{WORKSPACES}");
+    profile.write(&updated);
+    let result = wm
+      .process_commands(
+        &vec![InvokeCommand::WmReloadConfig],
+        Some(a.id()),
+        &mut config,
+      )
+      .unwrap();
+    assert!(result.sync_pending);
+    assert_eq!(config.value_str, updated);
+    assert!(wm.state.pending_sync.reclassify_games);
+    assert_eq!(wm.state.test_platform_sync.attempts, 1);
+    assert!(std::iter::from_fn(|| wm.event_rx.try_recv().ok()).any(|event| matches!(event, WmEvent::UserConfigChanged { config_string, .. } if config_string == updated)));
+  }
+
+  #[test]
+  fn failed_reload_hooks_deferred_while_paused_are_rolled_back_once() {
+    let (mut state, _, _, _, a, _) = fixture();
+    state.test_finish_initialization();
+    state.is_paused = true;
+    let profile = Profile::new();
+    profile.write(WORKSPACES);
+    let mut config = UserConfig::new(Some(profile.0.clone())).unwrap();
+    let mut wm = manager(state);
+    let updated = format!("general:\n  hide_method: hide\n  config_reload_commands: ['move --workspace 2', 'wm-layout-restore']\n{WORKSPACES}");
+    profile.write(&updated);
+    assert!(wm
+      .process_commands(
+        &vec![InvokeCommand::WmReloadConfig],
+        Some(a.id()),
+        &mut config
+      )
+      .is_ok());
+    assert_eq!(wm.state.test_platform_sync.attempts, 0);
+    assert!(wm.state.pending_sync.has_reload_commands());
+    assert_eq!(config.value_str, updated);
+    assert!(matches!(
+      wm.event_rx.try_recv().unwrap(),
+      WmEvent::UserConfigChanged { .. }
+    ));
+    let before = LayoutSnapshot::capture(&wm.state);
+    wm.state.pending_sync.reset_after_pause();
+    wm.state.is_paused = false;
+    wm.apply_deferred_reload_commands(&mut config);
+    assert_eq!(LayoutSnapshot::capture(&wm.state), before);
+    assert!(!wm.state.pending_sync.has_reload_commands());
+    assert_eq!(config.value_str, updated);
+    assert!(wm
+      .state
+      .layout_memory
+      .error
+      .as_ref()
+      .unwrap()
+      .contains("Layout restoration is disabled"));
+    let history = wm.state.layout_memory.history.len();
+    wm.apply_deferred_reload_commands(&mut config);
+    assert_eq!(wm.state.layout_memory.history.len(), history);
+  }
 
   #[test]
   fn game_desktop_reload_defers_visibility_taskbar_borders_and_reload_commands(

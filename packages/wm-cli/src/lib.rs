@@ -2,7 +2,15 @@ use anyhow::Context;
 use wm_common::ClientResponseData;
 use wm_ipc_client::IpcClient;
 
+mod config_file;
+
 pub async fn start(args: Vec<String>) -> anyhow::Result<()> {
+  if let wm_common::AppCommand::Config { file, command } =
+    wm_common::AppCommand::parse_with_default(&args)
+  {
+    return config_file::run(&file, command);
+  }
+
   let mut client = IpcClient::connect().await?;
 
   let message = args[1..].join(" ");

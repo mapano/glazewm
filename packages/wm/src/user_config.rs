@@ -1,8 +1,13 @@
-use std::{collections::HashMap, env, fs, path::PathBuf};
+use std::{
+  collections::HashMap,
+  env, fs,
+  io::{self, Write},
+  path::PathBuf,
+};
 
 use anyhow::{Context, Result};
 use wm_common::{
-  InvokeCommand, KeybindingConfig, MatchType, ParsedConfig,
+  parse_config, InvokeCommand, KeybindingConfig, MatchType, ParsedConfig,
   WindowMatchConfig, WindowRuleConfig, WindowRuleEvent, WorkspaceConfig,
 };
 
@@ -86,7 +91,25 @@ impl UserConfig {
       .or_else(|| env::var("GLAZEWM_CONFIG_PATH").ok().map(PathBuf::from))
       .unwrap_or(default_config_path);
 
-    let (config_value, config_str) = Self::read(&config_path)?;
+    let config_str = match fs::read_to_string(&config_path) {
+      Ok(text) => text,
+      Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Self::create_sample(&config_path)?;
+        fs::read_to_string(&config_path)
+          .context("Unable to read config file.")?
+      }
+      Err(error) => {
+        return Err(error).context("Unable to read config file.")
+      }
+    };
+    Self::from_text(config_path, config_str)
+  }
+
+  fn from_text(
+    config_path: PathBuf,
+    config_str: String,
+  ) -> anyhow::Result<Self> {
+    let config_value = parse_config(&config_str)?;
 
     let window_rules_by_event = Self::window_rules_by_event(&config_value);
 
@@ -101,151 +124,6 @@ impl UserConfig {
     })
   }
 
-  /// Reads and validates the user config from the given path.
-  ///
-  /// Creates a new config file from sample if it doesn't exist.
-  fn read(
-    config_path: &PathBuf,
-  ) -> anyhow::Result<(ParsedConfig, String)> {
-    if !config_path.exists() {
-      Self::create_sample(config_path)?;
-    }
-
-    let config_str = fs::read_to_string(config_path)
-      .context("Unable to read config file.")?;
-
-    // TODO: Improve error formatting of serde_yaml errors. Something
-    // similar to https://github.com/AlexanderThaller/format_serde_error
-    let config_value: ParsedConfig = serde_yaml::from_str(&config_str)?;
-    Self::validate_value(&config_value)?;
-    let supplied: serde_yaml::Value = serde_yaml::from_str(&config_str)?;
-    let known = serde_yaml::to_value(&config_value)?;
-    Self::warn_unknown_fields(&supplied, &known, "");
-
-    Ok((config_value, config_str))
-  }
-
-  /// Validates references before atomically replacing the active
-  /// configuration.
-  fn validate_value(value: &ParsedConfig) -> anyhow::Result<()> {
-    if let Some(id) = &value.general.game_desktop.work_desktop {
-      uuid::Uuid::parse_str(id)
-        .context("Invalid game_desktop.work_desktop GUID.")?;
-    }
-    anyhow::ensure!(
-      !value.general.game_desktop.enabled
-        || !value.general.game_desktop.name.trim().is_empty(),
-      "Game desktop name must not be empty."
-    );
-    let mut names = std::collections::HashSet::new();
-    anyhow::ensure!(
-      !value.workspaces.is_empty(),
-      "At least one workspace must be configured."
-    );
-    for workspace in &value.workspaces {
-      anyhow::ensure!(
-        !workspace.name.trim().is_empty() && names.insert(&workspace.name),
-        "Workspace names must be nonempty and unique."
-      );
-    }
-    for rule in &value.window_rules {
-      for command in &rule.commands {
-        if let InvokeCommand::Move(args) = command {
-          if let Some(name) = &args.workspace {
-            anyhow::ensure!(
-              names.contains(name),
-              "Window rule references unknown workspace {name}."
-            );
-          }
-        }
-      }
-      for matcher in &rule.match_window {
-        for field in [
-          &matcher.window_process,
-          &matcher.window_class,
-          &matcher.window_title,
-        ]
-        .into_iter()
-        .flatten()
-        {
-          match field {
-            MatchType::Regex { regex }
-            | MatchType::NotRegex { not_regex: regex } => {
-              regex::Regex::new(regex)
-                .context("Invalid window rule regex.")?;
-            }
-            _ => {}
-          }
-        }
-      }
-    }
-    for (index, rule) in value.window_rules.iter().enumerate() {
-      for other in &value.window_rules[index + 1..] {
-        if rule.match_window == other.match_window
-          && rule.commands != other.commands
-        {
-          tracing::warn!("Multiple different rules have the same matcher; they execute in configuration order.");
-        }
-      }
-    }
-    Ok(())
-  }
-
-  /// Warns about unknown mapping fields while preserving forward
-  /// compatibility.
-  fn warn_unknown_fields(
-    supplied: &serde_yaml::Value,
-    known: &serde_yaml::Value,
-    path: &str,
-  ) {
-    // Process names are user-defined dictionary keys, not config fields.
-    if path == "general.hide_method_overrides." {
-      return;
-    }
-    fn snake(value: &str) -> String {
-      value
-        .chars()
-        .flat_map(|c| {
-          if c.is_uppercase() {
-            vec!['_', c.to_ascii_lowercase()]
-          } else {
-            vec![c]
-          }
-        })
-        .collect()
-    }
-    match (supplied, known) {
-      (
-        serde_yaml::Value::Mapping(input),
-        serde_yaml::Value::Mapping(schema),
-      ) => {
-        for (key, value) in input {
-          let Some(key) = key.as_str() else { continue };
-          let nested = format!("{path}{key}.");
-          if let Some((_, expected)) = schema
-            .iter()
-            .find(|(k, _)| k.as_str().is_some_and(|k| snake(k) == key))
-          {
-            Self::warn_unknown_fields(value, expected, &nested);
-          } else {
-            tracing::warn!("Unknown configuration field: {path}{key}");
-          }
-        }
-      }
-      (
-        serde_yaml::Value::Sequence(input),
-        serde_yaml::Value::Sequence(schema),
-      ) => {
-        for (index, value) in input.iter().enumerate() {
-          if let Some(expected) = schema.get(index) {
-            Self::warn_unknown_fields(value, expected, path);
-          }
-        }
-      }
-      _ => {}
-    }
-  }
-
   /// Initializes a new config file from the sample config resource.
   fn create_sample(config_path: &PathBuf) -> Result<()> {
     let parent_dir =
@@ -255,20 +133,32 @@ impl UserConfig {
       format!("Unable to create directory {}.", &config_path.display())
     })?;
 
-    fs::write(config_path, SAMPLE_CONFIG).with_context(|| {
-      format!("Unable to write to {}.", config_path.display())
-    })?;
+    match fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .open(config_path)
+    {
+      Ok(mut file) => {
+        file.write_all(SAMPLE_CONFIG.as_bytes()).with_context(|| {
+          format!("Unable to write to {}.", config_path.display())
+        })?
+      }
+      Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+      Err(error) => {
+        return Err(error).with_context(|| {
+          format!("Unable to create {}.", config_path.display())
+        })
+      }
+    }
 
     Ok(())
   }
 
   pub fn reload(&mut self) -> anyhow::Result<()> {
-    let (config_value, config_str) = Self::read(&self.path)?;
-
-    self.window_rules_by_event =
-      Self::window_rules_by_event(&config_value);
-    self.value = config_value;
-    self.value_str = config_str;
+    let text = fs::read_to_string(&self.path)
+      .context("Unable to read config file.")?;
+    let candidate = Self::from_text(self.path.clone(), text)?;
+    *self = candidate;
 
     Ok(())
   }

@@ -1,3 +1,5 @@
+param([string]$CliPath = "glazewm.exe")
+
 $ErrorActionPreference = "Stop"
 
 $configPath = Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path "config.yaml"
@@ -95,62 +97,54 @@ function Test-ClassMatcherForWindow {
 }
 
 function Get-ConfigLines {
-  $text = Get-Content -Raw -LiteralPath $configPath -Encoding UTF8
+  $text = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($configPath))
   $lineEnding = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
   $lines = [System.Collections.Generic.List[string]]::new()
   $lines.AddRange([string[]]([regex]::Split($text, "\r\n|\n|\r")))
 
   return [pscustomobject]@{
+    Text = $text
     Lines = $lines
     LineEnding = $lineEnding
   }
 }
 
-function Save-ConfigLines {
-  param([Parameter(Mandatory = $true)]$Config)
+function Invoke-LocalConfig {
+  param([Parameter(Mandatory = $true)][string[]]$Arguments)
 
-  $updated = ($Config.Lines -join $Config.LineEnding)
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  Copy-Item -LiteralPath $configPath -Destination ($configPath + '.before-assignment-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
-  [System.IO.File]::WriteAllText($configPath, $updated, $utf8NoBom)
+  $output = & $cliPath config --file $configPath @Arguments 2>&1
+  if ($LASTEXITCODE -ne 0) { throw ($output -join "`n") }
+  return ($output | ConvertFrom-Json)
+}
+
+function Invoke-ConfigEdit {
+  param([Parameter(Mandatory = $true)]$Edit)
+
+  $request = [IO.Path]::GetTempFileName()
+  try {
+    $json = ConvertTo-Json -InputObject $Edit -Compress
+    [IO.File]::WriteAllText($request, $json, [Text.UTF8Encoding]::new($false))
+    Invoke-LocalConfig -Arguments @('apply', '--edit', $request) | Out-Null
+  } finally {
+    Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue
+  }
+}
+
+function Save-ConfigLines {
+  param([Parameter(Mandatory = $true)]$Config, [string]$RemoveGameProcess)
+
+  $edit = @{
+    type = 'replace'
+    original = $Config.Text
+    candidate = ($Config.Lines -join $Config.LineEnding)
+  }
+  if ($RemoveGameProcess) { $edit.remove_game_process = $RemoveGameProcess }
+  Invoke-ConfigEdit -Edit $edit
 }
 
 function Get-GameAssignments {
-  $config = Get-ConfigLines
-  $start = $config.Lines.IndexOf('  game_desktop:')
-  if ($start -lt 0) { throw 'Missing general.game_desktop configuration.' }
-  $end = $start + 1
-  while ($end -lt $config.Lines.Count -and $config.Lines[$end] -notmatch '^\S|^  \S') { $end++ }
-  $field = -1
-  $fieldEnd = -1
-  $processes = @()
-  for ($i = $start + 1; $i -lt $end; $i++) {
-    if ($config.Lines[$i] -match '^    game_processes:\s*(.*)$') {
-      $field = $i
-      $inline = $Matches[1].Trim()
-      $fieldEnd = $i + 1
-      if ($inline.StartsWith('[')) {
-        # Inline values written by this dialog are JSON, also valid YAML.
-        $parsed = ConvertFrom-Json -InputObject $inline
-        foreach ($entry in $parsed) {
-          if ($entry -isnot [string]) { throw 'game_processes must contain application names only.' }
-          $processes += [string]$entry
-        }
-      } elseif ($inline -and -not $inline.StartsWith('#')) {
-        throw 'game_processes must be a list of application names.'
-      } else {
-        while ($fieldEnd -lt $end -and $config.Lines[$fieldEnd] -match '^      -\s+(.+?)\s*$') {
-          $entry = $Matches[1]
-          if ($entry.StartsWith('"')) { $entry = $entry | ConvertFrom-Json }
-          elseif ($entry.StartsWith("'")) { $entry = $entry.Substring(1, $entry.Length - 2).Replace("''", "'") }
-          $processes += [string]$entry
-          $fieldEnd++
-        }
-      }
-      break
-    }
-  }
-  return [pscustomobject]@{ Config = $config; Start = $start; Field = $field; FieldEnd = $fieldEnd; Processes = @($processes) }
+  $result = Invoke-LocalConfig -Arguments @('inspect')
+  return [pscustomobject]@{ Processes = @($result.gameProcesses) }
 }
 
 function Test-GameAssignment {
@@ -161,22 +155,19 @@ function Test-GameAssignment {
 
 function Update-GameAssignment {
   param([string]$ProcessName, [bool]$IsGame)
-  $saved = Get-GameAssignments
-  $normalized = $ProcessName -replace '(?i)\.exe$', ''
-  if ([string]::IsNullOrWhiteSpace($normalized)) { throw 'Missing application name.' }
-  $processes = @($saved.Processes | Where-Object { ($_ -replace '(?i)\.exe$', '') -ine $normalized })
-  if ($IsGame) { $processes += $normalized }
-  $json = ConvertTo-Json -InputObject ([string[]]$processes) -Compress
-  $line = "    game_processes: $json"
-  if ($saved.Field -ge 0) {
-    $saved.Config.Lines.RemoveRange($saved.Field, $saved.FieldEnd - $saved.Field)
-    $saved.Config.Lines.Insert($saved.Field, $line)
-  } else { $saved.Config.Lines.Insert($saved.Start + 1, $line) }
-  Save-ConfigLines -Config $saved.Config
+  Invoke-ConfigEdit -Edit @{ type = 'game'; process = $ProcessName; assigned = $IsGame }
+}
+
+function Invoke-ConfigReload {
+  $response = & $cliPath command wm-reload-config | ConvertFrom-Json
+  if ($LASTEXITCODE -ne 0 -or -not $response.success) {
+    $message = if ($response.error) { $response.error } else { 'GlazeWM did not accept the configuration reload.' }
+    throw $message
+  }
 }
 
 function Get-AssignableWindows {
-  $response = glazewm.exe query windows | ConvertFrom-Json
+  $response = & $cliPath query windows | ConvertFrom-Json
   $windows = @($response.data.windows)
   $knownHandles = [System.Collections.Generic.HashSet[int64]]::new()
   foreach ($window in $windows) {
@@ -275,7 +266,7 @@ function Get-CurrentWorkspaceLabel {
   }
 
   try {
-    $response = glazewm.exe query workspaces | ConvertFrom-Json
+    $response = & $cliPath query workspaces | ConvertFrom-Json
     foreach ($workspace in @($response.data.workspaces)) {
       $found = Find-WindowWorkspaceNode -Node $workspace -WindowId $WindowId -Workspace $workspace
       if ($null -ne $found) {
@@ -586,7 +577,8 @@ function Remove-ExistingUserRule {
 function Update-UserRule {
   param(
     [Parameter(Mandatory = $true)][string[]]$RuleLines,
-    [Parameter(Mandatory = $true)][string[]]$DedupNeedles
+    [Parameter(Mandatory = $true)][string[]]$DedupNeedles,
+    [Parameter(Mandatory = $true)][string]$RemoveGameProcess
   )
 
   $begin = "  # BEGIN USER WINDOW ASSIGNMENTS"
@@ -604,7 +596,7 @@ function Update-UserRule {
     Remove-ExistingUserRule -Lines $lines -BeginIndex $beginIndex -EndIndex ([ref]$endIndex) -Needle $needle
   }
   $lines.InsertRange($endIndex, [string[]]$RuleLines)
-  Save-ConfigLines -Config $config
+  Save-ConfigLines -Config $config -RemoveGameProcess $RemoveGameProcess
 }
 
 function Update-Assignment {
@@ -633,7 +625,7 @@ function Update-Assignment {
 
   $ruleLines += "        $classMatcher"
 
-  Update-UserRule -RuleLines $ruleLines -DedupNeedles @("window_process: {equals: ""$escapedProcess""}")
+  Update-UserRule -RuleLines $ruleLines -DedupNeedles @("window_process: {equals: ""$escapedProcess""}") -RemoveGameProcess $ProcessName
 }
 
 $windows = Get-AssignableWindows
@@ -648,9 +640,9 @@ if ($null -eq $selectedAction) {
 }
 
 $selectedWindow = $selectedAction.Window
-Update-GameAssignment -ProcessName $selectedWindow.ProcessName -IsGame $selectedAction.IsGame
 if ($selectedAction.IsGame) {
-  glazewm.exe command wm-reload-config | Out-Null
+  Update-GameAssignment -ProcessName $selectedWindow.ProcessName -IsGame $true
+  Invoke-ConfigReload
   exit 0
 }
 $workspaceName = [string]$selectedAction.Workspace.Name
@@ -658,19 +650,19 @@ $ignoreTiling = [bool]$selectedAction.IgnoreTiling
 $setFloating = ((-not $selectedWindow.HasGlazeId) -and $ignoreTiling)
 $useIgnore = ($selectedWindow.HasGlazeId -and $ignoreTiling)
 Update-Assignment -ProcessName $selectedWindow.ProcessName -ClassName $selectedWindow.ClassName -WorkspaceName $workspaceName -IgnoreTiling $useIgnore -SetFloating $setFloating
+Invoke-ConfigReload
 
 if ($selectedWindow.HasGlazeId -and $selectedWindow.IsIgnored) {
-  glazewm.exe command --id $selectedWindow.Id set-tiling | Out-Null
+  & $cliPath command --id $selectedWindow.Id set-tiling | Out-Null
 }
 
 if ($selectedWindow.HasGlazeId) {
-  glazewm.exe command --id $selectedWindow.Id move --workspace $workspaceName | Out-Null
+  & $cliPath command --id $selectedWindow.Id move --workspace $workspaceName | Out-Null
 }
 if ($selectedWindow.HasGlazeId -and $useIgnore) {
-  glazewm.exe command --id $selectedWindow.Id ignore | Out-Null
+  & $cliPath command --id $selectedWindow.Id ignore | Out-Null
 }
 
-glazewm.exe command wm-reload-config | Out-Null
 if (-not $selectedWindow.HasGlazeId) {
-  glazewm.exe command wm-redraw | Out-Null
+  & $cliPath command wm-redraw | Out-Null
 }

@@ -376,19 +376,11 @@ fn matches_game_application(
   process: &str,
   config: &GameDesktopConfig,
 ) -> bool {
-  fn name(value: &str) -> String {
-    value
-      .trim()
-      .to_ascii_lowercase()
-      .trim_end_matches(".exe")
-      .to_owned()
-  }
-  let process = name(process);
+  let process = wm_common::game_process_name(process);
   !process.is_empty()
-    && config
-      .game_processes
-      .iter()
-      .any(|entry| name(entry) == process)
+    && config.game_processes.iter().any(|entry| {
+      wm_common::game_process_name(entry).eq_ignore_ascii_case(process)
+    })
 }
 
 /// Identifies real monitor-covering fullscreen, including borderless
@@ -790,8 +782,10 @@ pub fn poll(
     settings,
     &mut state.ignored_windows,
   );
-  crate::commands::general::run_deferred_reload_commands(state, config)?;
-  if state.game_desktop.on_games || state.game_desktop.needs_reconcile {
+  if state.game_desktop.on_games
+    || state.game_desktop.needs_reconcile
+    || state.pending_sync.reclassify_games
+  {
     state.workspace_animation = None;
     state.drop_preview = None;
     // Also adopts minimized games when WM restarts on a different desktop.
@@ -807,6 +801,7 @@ pub fn poll(
         state.game_desktop.report(&error);
       }
     }
+    state.pending_sync.reclassify_games = false;
   }
   sync_desktop_commands(state, config)?;
   activate_game(state)?;
