@@ -36,26 +36,33 @@ pub fn platform_sync(
     }
     if state.game_desktop.suspended { return Ok(()); }
   }
-  // Publish committed logical focus even while native work is in backoff.
-  // An OS focus acknowledgement may arrive before the next retry and
-  // clear needs_focus_update; it must not swallow the IPC notification.
-  if state.pending_sync.needs_focus_notification() {
-    let focused =
-      state.focused_container().context("No focused container.")?;
-    state.emit_event(WmEvent::FocusChanged {
-      focused_container: focused.to_dto()?,
-    });
-    state.pending_sync.acknowledge_focus_notification();
-  }
-  if state
+  let backed_off = state
     .layout_memory
     .global_sync_failure
     .as_ref()
     .is_some_and(|failure| {
       failure.attempts >= 5
         || failure.next_attempt > std::time::Instant::now()
-    })
-  {
+    });
+  // Publish committed logical focus even while native work is in backoff.
+  // An OS focus acknowledgement may arrive before the next retry and
+  // clear needs_focus_update; it must not swallow the IPC notification.
+  if state.pending_sync.needs_focus_notification() {
+    let focused = state
+      .focused_container()
+      .context("No focused container.")
+      .and_then(|focused| focused.to_dto());
+    let focused = match focused {
+      Ok(focused) => focused,
+      Err(_) if backed_off => return Ok(()),
+      Err(error) => return finish_sync(Err(error), state),
+    };
+    state.emit_event(WmEvent::FocusChanged {
+      focused_container: focused,
+    });
+    state.pending_sync.acknowledge_focus_notification();
+  }
+  if backed_off {
     return Ok(());
   }
   // Unit-test command flows use a value-only backend. They cannot invoke
@@ -79,12 +86,74 @@ pub fn platform_sync(
   }
 }
 
+/// Advances due native work without running commands or model transactions.
+pub fn retry_pending_sync(
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  if state.is_paused {
+    return Ok(());
+  }
+  let now = std::time::Instant::now();
+  let due = state.layout_memory.sync_tasks.due(now);
+  for &(id, operation) in &due {
+    if let Some(container) = state.container_by_id(id) {
+      match operation {
+        Operation::Focus => {
+          state.pending_sync.queue_focus_retry();
+        }
+        Operation::Cursor => {
+          state.pending_sync.queue_cursor_jump();
+        }
+        Operation::Minimize => {}
+        Operation::ZOrder => {
+          if let Some(workspace) = container.workspace() {
+            state.pending_sync.queue_workspace_to_reorder(workspace);
+          }
+        }
+        _ => {
+          state.pending_sync.queue_container_to_redraw(container);
+        }
+      }
+    } else {
+      state.layout_memory.sync_tasks.failures.remove(&(id, operation));
+    }
+  }
+  let redraw_due = state
+    .layout_memory
+    .sync_failures
+    .iter()
+    .filter(|(_, failure)| {
+      failure.attempts < 5 && failure.next_attempt <= now
+    })
+    .map(|(id, _)| *id)
+    .collect::<Vec<_>>();
+  for &id in &redraw_due {
+    if let Some(window) = state.container_by_id(id) {
+      state.pending_sync.queue_container_to_redraw(window);
+    } else {
+      state.layout_memory.sync_failures.remove(&id);
+    }
+  }
+  let global_due = state
+    .layout_memory
+    .global_sync_failure
+    .as_ref()
+    .is_some_and(|failure| {
+      failure.attempts < 5 && failure.next_attempt <= now
+    });
+  if !redraw_due.is_empty() || !due.is_empty() || global_due {
+    platform_sync(state, config)?;
+  }
+  Ok(())
+}
+
 fn finish_sync(
   result: anyhow::Result<()>,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
   match &result {
-    Ok(()) => state.layout_memory.global_sync_failure = None,
+    Ok(()) => state.layout_memory.reset_global_sync_failure(),
     Err(error) => {
       let previous = state
         .layout_memory

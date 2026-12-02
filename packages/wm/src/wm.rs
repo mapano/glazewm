@@ -49,6 +49,10 @@ use crate::{
   wm_state::WmState,
 };
 
+mod transaction;
+
+use transaction::Committed;
+
 pub struct WindowManager {
   pub event_rx: mpsc::UnboundedReceiver<WmEvent>,
   pub exit_rx: mpsc::UnboundedReceiver<()>,
@@ -199,6 +203,7 @@ impl WindowManager {
     self.transaction(config, reason, |wm, config| {
       wm.process_event_inner(event, config, reads)
     })
+    .map(|_| ())
   }
 
   /// Reference path for differential tests: always takes the full
@@ -220,6 +225,7 @@ impl WindowManager {
     self.transaction(config, "reference event".into(), |wm, config| {
       wm.process_event_inner(event, config, reads)
     })
+    .map(|_| ())
   }
 
   /// Applies a mutation, validates it, then publishes and synchronizes.
@@ -272,165 +278,6 @@ impl WindowManager {
       }
     }
     Ok(())
-  }
-
-  /// Applies a mutation, validates it, then publishes and synchronizes.
-  pub(crate) fn transaction<T>(
-    &mut self,
-    config: &mut UserConfig,
-    reason: String,
-    operation: impl FnOnce(&mut Self, &mut UserConfig) -> anyhow::Result<T>,
-  ) -> anyhow::Result<T> {
-    let started = std::time::Instant::now();
-    let span = tracing::debug_span!("layout_transaction", transaction_id = %Uuid::new_v4(), reason = %reason);
-    let _entered = span.enter();
-    tracing::debug!("Transaction started");
-    let checkpoint = crate::layout::TreeCheckpoint::capture(
-      &self.state.root_container.clone().into(),
-    )?;
-    let before =
-      crate::layout_memory::LayoutSnapshot::capture(&self.state);
-    let memory = self.state.layout_memory.clone();
-    let pending = self.state.pending_sync.clone();
-    let ignored = self.state.ignored_windows.clone();
-    let recent = self.state.recent_workspace_name.clone();
-    let bindings = self.state.binding_modes.clone();
-    let paused = self.state.is_paused;
-    let was_focus_synced = self.state.is_focus_synced;
-    let removal_timestamp = self.state.unmanaged_or_minimized_timestamp;
-    let old_config = config.clone();
-    *self.state.buffered_events.borrow_mut() = Some(Vec::new());
-    let result = operation(self, config).and_then(|value| {
-      crate::layout::validate(&self.state.root_container.clone().into())?;
-      Ok(value)
-    });
-    let events = self
-      .state
-      .buffered_events
-      .borrow_mut()
-      .take()
-      .unwrap_or_default();
-    match result {
-      Err(error) => {
-        checkpoint.restore();
-        self.state.pending_sync = pending;
-        self.state.ignored_windows = ignored;
-        self.state.recent_workspace_name = recent;
-        self.state.binding_modes = bindings;
-        self.state.is_paused = paused;
-        self.state.is_focus_synced = was_focus_synced;
-        self.state.unmanaged_or_minimized_timestamp = removal_timestamp;
-        self.state.layout_memory = memory;
-        self
-          .state
-          .layout_memory
-          .diagnose(reason.clone(), format!("rolled back: {error:#}"));
-        *config = old_config;
-        tracing::error!(operation = %reason, "Layout transaction rolled back: {error:#}");
-        Err(error)
-      }
-      Ok(value) => {
-        drop(memory);
-        drop(old_config);
-        let after =
-          crate::layout_memory::LayoutSnapshot::capture(&self.state);
-        let geometry_changed =
-          before.geometry_signature() != after.geometry_signature();
-        if geometry_changed
-          && !self
-            .state
-            .windows()
-            .iter()
-            .any(|w| w.active_drag().is_some())
-        {
-          // Redraw from the committed tree, never a removed split.
-          for layout in &after.workspaces {
-            if before.workspaces.iter().find(|w| w.name == layout.name)
-              != Some(layout)
-            {
-              if let Some(workspace) =
-                self.state.workspace_by_name(&layout.name)
-              {
-                self
-                  .state
-                  .pending_sync
-                  .queue_container_to_redraw(workspace);
-              }
-            }
-          }
-        }
-        if !config.value.general.remember_window_layout {
-          self.state.layout_memory.undo.clear();
-          self.state.layout_memory.redo.clear();
-          self.state.layout_memory.drag_before = None;
-          self.state.layout_memory.dirty_since = None;
-          self.state.layout_memory.saved = None;
-          self.state.layout_memory.deferred.clear();
-          self.state.layout_memory.temporary.clear();
-          self.state.layout_memory.unresolved.clear();
-        } else if self
-          .state
-          .windows()
-          .iter()
-          .any(|w| w.active_drag().is_some())
-        {
-          self
-            .state
-            .layout_memory
-            .drag_before
-            .get_or_insert(before.into());
-        } else {
-          let drag_before = self.state.layout_memory.drag_before.take();
-          if let Some(drag_before) = drag_before {
-            self.state.layout_memory.record(drag_before, &after, reason);
-          } else {
-            self.state.layout_memory.record_prechecked(
-              before.into(),
-              &after,
-              reason,
-              geometry_changed,
-            );
-          }
-        }
-        for event in events {
-          self.state.emit_event(event);
-        }
-        if !self.state.is_paused && self.state.pending_sync.has_changes() {
-          let sync = platform_sync(&mut self.state, config);
-          let mut errors = self
-            .state
-            .layout_memory
-            .sync_failures
-            .values()
-            .map(|failure| failure.error.clone())
-            .collect::<Vec<_>>();
-          errors.extend(
-            self.state.layout_memory.sync_tasks.failures.iter().map(
-              |((id, operation), failure)| {
-                format!("{id} {operation:?}: {}", failure.error)
-              },
-            ),
-          );
-          if let Err(error) = &sync {
-            tracing::warn!(error = %format!("{error:#}"), "Committed layout could not synchronize with native windows");
-            errors.push(error.to_string());
-            self.state.layout_memory.error = Some(error.to_string());
-          }
-          if let Some(diagnostic) =
-            self.state.layout_memory.history.back_mut()
-          {
-            diagnostic.sync_errors = errors;
-          }
-          sync?;
-        }
-        tracing::debug!(
-          elapsed_us = started.elapsed().as_micros() as u64,
-          geometry_changed,
-          "Transaction committed"
-        );
-        Ok(value)
-      }
-    }
   }
 
   fn process_event_inner(
@@ -553,12 +400,15 @@ impl WindowManager {
     commands: &Vec<InvokeCommand>,
     subject_container_id: Option<Uuid>,
     config: &mut UserConfig,
-  ) -> anyhow::Result<Uuid> {
+  ) -> anyhow::Result<Committed<Uuid>> {
     let mut same_workspace_return = false;
     #[cfg(target_os = "windows")]
     if commands == &vec![InvokeCommand::WmToggleGameDesktop] {
       crate::game_desktop::toggle(&mut self.state, config)?;
-      return Ok(self.state.root_container.id());
+      return Ok(Committed {
+        value: self.state.root_container.id(),
+        sync_pending: self.state.has_pending_platform_sync(),
+      });
     }
     #[cfg(target_os = "windows")]
     {
@@ -581,7 +431,7 @@ impl WindowManager {
     self.transaction(config, format!("{commands:?}"), |wm, config| {
       // Explicit commands may retry; automatic events must respect
       // backoff.
-      wm.state.layout_memory.global_sync_failure = None;
+      wm.state.layout_memory.reset_global_sync_failure();
       // An explicit target on Games must select that workspace even when
       // toggle_workspace_on_refocus is enabled for ordinary Work shortcuts.
       let result = if same_workspace_return {

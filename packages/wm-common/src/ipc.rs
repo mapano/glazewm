@@ -56,6 +56,10 @@ pub struct BindingModesData {
 #[serde(rename_all = "camelCase")]
 pub struct CommandData {
   pub subject_container_id: Uuid,
+  /// The command committed, and the WM still has native work outstanding.
+  /// A client can inspect it with `query layout-status`.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub sync_pending: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -114,6 +118,22 @@ mod tests {
   use serde_json::{from_value, json, to_value};
 
   use super::*;
+
+  #[test]
+  fn command_response_accepts_old_payload_and_omits_completed_sync_flag(
+  ) -> anyhow::Result<()> {
+    let subject = Uuid::new_v4();
+    let old = json!({"subjectContainerId": subject});
+    let mut command: CommandData = from_value(old.clone())?;
+    assert!(!command.sync_pending);
+    assert_eq!(to_value(&command)?, old);
+    command.sync_pending = true;
+    assert_eq!(
+      to_value(command)?,
+      json!({"subjectContainerId": subject, "syncPending": true})
+    );
+    Ok(())
+  }
 
   #[test]
   fn windows_snapshot_accepts_older_message_and_serializes_watermark(

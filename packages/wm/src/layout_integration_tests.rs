@@ -513,7 +513,8 @@ fn command_undo_redo_retains_new_window_and_sync_failure_retains_work() {
       Some(a.id()),
       &mut config
     )
-    .is_err());
+    .unwrap()
+    .sync_pending);
   assert!(wm.state.pending_sync.has_changes());
   assert_ne!(a.to_rect().unwrap(), before.0);
   wm.state.test_platform_sync.failure = None;

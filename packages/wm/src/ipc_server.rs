@@ -219,6 +219,7 @@ impl IpcServer {
         QueryCommand::LayoutStatus => {
           ClientResponseData::Layout(serde_json::json!({
             "layoutStatus": {"error": wm.state.layout_memory.error,
+              "syncPending": wm.state.has_pending_platform_sync(),
               "unresolved":wm.state.layout_memory.unresolved,
               "undoCount":wm.state.layout_memory.undo.len(), "redoCount":wm.state.layout_memory.redo.len(),
               "protected":wm.state.layout_memory.protect_file,
@@ -321,14 +322,15 @@ impl IpcServer {
         subject_container_id,
         command,
       } => {
-        let subject_container_id = wm.process_commands(
+        let result = wm.process_commands(
           &vec![command],
           subject_container_id,
           config,
         )?;
 
         ClientResponseData::Command(CommandData {
-          subject_container_id,
+          subject_container_id: result.value,
+          sync_pending: result.sync_pending,
         })
       }
       AppCommand::Sub { events } => {
@@ -649,3 +651,6 @@ mod connection_tests {
     assert!(disconnect("sub --events all", true, false).await.is_err());
   }
 }
+
+#[cfg(test)]
+mod transaction_tests;

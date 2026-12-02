@@ -227,38 +227,8 @@ async fn start_wm(
           crate::events::update_drop_preview(&mut wm.state, &config);
           last_preview = std::time::Instant::now();
         }
-        if !wm.state.is_paused {
-          let due = wm.state.layout_memory.sync_tasks.due(std::time::Instant::now());
-          for (id, operation) in &due {
-            if let Some(container) = wm.state.container_by_id(*id) {
-              match operation {
-                crate::sync_tasks::Operation::Focus => { wm.state.pending_sync.queue_focus_retry(); },
-                crate::sync_tasks::Operation::Cursor => { wm.state.pending_sync.queue_cursor_jump(); },
-                crate::sync_tasks::Operation::Minimize => {},
-                crate::sync_tasks::Operation::ZOrder => {
-                  if let Some(workspace) = container.workspace() {
-                    wm.state.pending_sync.queue_workspace_to_reorder(workspace);
-                  }
-                },
-                _ => { wm.state.pending_sync.queue_container_to_redraw(container); },
-              }
-            } else {
-              wm.state.layout_memory.sync_tasks.failures.remove(&(*id, *operation));
-            }
-          }
-          let retry = wm.state.layout_memory.sync_failures.iter()
-            .filter(|(_, failure)| failure.attempts < 5 && failure.next_attempt <= std::time::Instant::now())
-            .map(|(id, _)| *id).collect::<Vec<_>>();
-          for id in &retry {
-            if let Some(window) = wm.state.container_by_id(*id) { wm.state.pending_sync.queue_container_to_redraw(window); }
-            else { wm.state.layout_memory.sync_failures.remove(id); }
-          }
-          let global_retry = wm.state.layout_memory.global_sync_failure.as_ref().is_some_and(|f| f.attempts < 5 && f.next_attempt <= std::time::Instant::now());
-          if !retry.is_empty() || !due.is_empty() || global_retry {
-            if let Err(error) = crate::commands::general::platform_sync(&mut wm.state, &config) {
-              wm.state.layout_memory.error = Some(error.to_string());
-            }
-          }
+        if let Err(error) = crate::commands::general::retry_pending_sync(&mut wm.state, &config) {
+          wm.state.layout_memory.error = Some(error.to_string());
         }
         if !wm.state.is_paused && wm.state.layout_memory.dirty_since
           .is_some_and(|time| time.elapsed() >= Duration::from_millis(750)) {

@@ -363,6 +363,15 @@ pub struct SyncFailure {
 }
 
 impl LayoutMemory {
+  /// Clears the global sync failure and its matching status message.
+  pub fn reset_global_sync_failure(&mut self) {
+    if let Some(failure) = self.global_sync_failure.take() {
+      if self.error.as_ref() == Some(&failure.error) {
+        self.error = None;
+      }
+    }
+  }
+
   pub fn record(
     &mut self,
     before: impl Into<crate::shared::Shared<LayoutSnapshot>>,
