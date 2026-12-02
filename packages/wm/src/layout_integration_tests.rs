@@ -720,6 +720,199 @@ fn temporary_position_survives_serialization_and_new_container_ids() {
 }
 
 #[test]
+fn legacy_layout_without_optional_fields_restores_window_order_and_sizes(
+) -> anyhow::Result<()> {
+  let (mut state, config, workspace, _, a, b) = fixture();
+  let snapshot: LayoutSnapshot = serde_json::from_str(
+    r#"{
+      "version": 1,
+      "workspaces": [{
+        "name": "1", "monitor": "", "direction": "vertical", "locked": false,
+        "children": [
+          {"size": 0.75, "direction": null, "children": [],
+           "window": {"id": "00000000-0000-4000-8000-000000000001",
+                      "handle": 501, "process": "", "class": "", "title": "B"},
+           "state": {"type": "tiling"}, "floating": null},
+          {"size": 0.25, "direction": null, "children": [],
+           "window": {"id": "00000000-0000-4000-8000-000000000002",
+                      "handle": 502, "process": "", "class": "", "title": "A"},
+           "state": {"type": "tiling"}, "floating": null}
+        ]
+      }]
+    }"#,
+  )?;
+
+  layout_memory::restore(&snapshot, &mut state, &config)?;
+
+  assert_eq!(
+    workspace
+      .children()
+      .iter()
+      .map(CommonGetters::id)
+      .collect::<Vec<_>>(),
+    vec![b.id(), a.id()]
+  );
+  assert_eq!(b.tiling_size().to_bits(), 0.75_f32.to_bits());
+  assert_eq!(a.tiling_size().to_bits(), 0.25_f32.to_bits());
+  assert!(b.to_rect()?.y() < a.to_rect()?.y());
+  assert!(state.layout_memory.unresolved.is_empty());
+  layout::validate(&state.root_container.as_container())
+}
+
+#[test]
+fn missing_workspace_does_not_detach_an_exact_match() -> anyhow::Result<()>
+{
+  let (mut state, config, one, _, a, _) = fixture();
+  let before = LayoutSnapshot::capture(&state);
+  let mut snapshot = before.clone();
+  snapshot.workspaces.retain(|layout| layout.name == "1");
+  snapshot.workspaces[0].name = "retired".into();
+  state.pending_sync.clear();
+
+  layout_memory::restore(&snapshot, &mut state, &config)?;
+
+  assert_eq!(a.workspace().unwrap().id(), one.id());
+  assert_eq!(LayoutSnapshot::capture(&state), before);
+  assert!(!state.pending_sync.has_changes());
+  assert!(state.layout_memory.deferred.is_empty());
+  assert_eq!(
+    state.layout_memory.unresolved,
+    vec!["retired: workspace no longer configured"]
+  );
+  layout::validate(&state.root_container.as_container())
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+fn unplugged_monitor_is_remembered_while_the_layout_stays_visible(
+) -> anyhow::Result<()> {
+  let (mut state, config, one, _, a, _) = fixture();
+  let monitor = one.monitor().unwrap();
+  let mut properties = monitor.native_properties();
+  properties.device_path = Some("connected display".into());
+  monitor.set_native_properties(properties);
+  let monitor_key = monitor.native_properties().stable_key();
+  let before = a.to_rect()?;
+  let mut snapshot = LayoutSnapshot::capture(&state);
+  snapshot.workspaces.retain(|layout| layout.name == "1");
+  snapshot.workspaces[0].monitor = "unplugged display".into();
+
+  layout_memory::restore(&snapshot, &mut state, &config)?;
+
+  assert_eq!(one.monitor().unwrap().id(), monitor.id());
+  assert_eq!(a.to_rect()?, before);
+  assert_eq!(
+    LayoutSnapshot::capture(&state).workspaces[0].monitor,
+    "unplugged display"
+  );
+  assert!(state.layout_memory.unresolved.is_empty());
+
+  snapshot.workspaces[0].monitor = monitor_key.clone();
+  layout_memory::restore(&snapshot, &mut state, &config)?;
+
+  assert!(!state.layout_memory.monitor_homes.contains_key("1"));
+  assert_eq!(
+    LayoutSnapshot::capture(&state).workspaces[0].monitor,
+    monitor_key
+  );
+  layout::validate(&state.root_container.as_container())
+}
+
+#[test]
+fn delayed_window_recovers_its_saved_slot_in_an_untouched_layout(
+) -> anyhow::Result<()> {
+  let (mut state, config, _, _, a, b) = fixture();
+  crate::commands::container::resize_tiling_container(
+    &a.clone().into(),
+    0.7,
+  );
+  let expected = (a.to_rect()?, b.to_rect()?);
+  let snapshot = LayoutSnapshot::capture(&state);
+  detach_container(a.into())?;
+  layout_memory::restore(&snapshot, &mut state, &config)?;
+  assert_eq!(state.layout_memory.deferred.len(), 1);
+  let before_admission = LayoutSnapshot::capture(&state);
+
+  let returning = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(105))
+    .title("A".into())
+    .call();
+  attach_bsp_container(
+    &returning.clone().into(),
+    &b.clone().into(),
+    &config.value.gaps,
+  )?;
+  layout_memory::restore_later_window(
+    &returning.clone().into(),
+    &before_admission,
+    &mut state,
+    &config,
+  )?;
+
+  assert_eq!((returning.to_rect()?, b.to_rect()?), expected);
+  assert!(state.layout_memory.deferred.is_empty());
+  assert!(state.layout_memory.unresolved.is_empty());
+  layout::validate(&state.root_container.as_container())
+}
+
+#[test]
+fn several_delayed_windows_preserve_the_same_manual_edit(
+) -> anyhow::Result<()> {
+  let (mut state, config, one, _, a, b) = fixture();
+  let c = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(103))
+    .title("C".into())
+    .call();
+  attach_bsp_container(
+    &c.clone().into(),
+    &b.clone().into(),
+    &config.value.gaps,
+  )?;
+  let saved = LayoutSnapshot::capture(&state);
+  detach_container(a.into())?;
+  detach_container(b.into())?;
+  layout_memory::restore(&saved, &mut state, &config)?;
+  assert_eq!(state.layout_memory.deferred[0].pending_ids.len(), 2);
+
+  let manual = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(104))
+    .title("Manual".into())
+    .call();
+  attach_bsp_container(
+    &manual.clone().into(),
+    &c.into(),
+    &config.value.gaps,
+  )?;
+  for (handle, title) in [(105, "A"), (106, "B")] {
+    let before_admission = LayoutSnapshot::capture(&state);
+    let returning = TilingWindow::mock()
+      .native(NativeWindow::mock_with_id(handle))
+      .title(title.into())
+      .call();
+    attach_bsp_container(
+      &returning.clone().into(),
+      &manual.clone().into(),
+      &config.value.gaps,
+    )?;
+    let expected =
+      layout_memory::WorkspaceLayout::capture(&one).tiling_signature();
+    layout_memory::restore_later_window(
+      &returning.into(),
+      &before_admission,
+      &mut state,
+      &config,
+    )?;
+    assert_eq!(
+      layout_memory::WorkspaceLayout::capture(&one).tiling_signature(),
+      expected
+    );
+  }
+
+  assert!(state.layout_memory.deferred.is_empty());
+  layout::validate(&state.root_container.as_container())
+}
+
+#[test]
 fn ambiguous_restarted_windows_are_not_assigned_by_order() {
   let (source, _, _, _, a, b) = fixture();
   a.update_native_properties(|p| p.title = "Identical".into());
