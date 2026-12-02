@@ -4,6 +4,8 @@
 
 ## Zakres i kierunek
 
+Dalszy rozwój, lokalna weryfikacja i odbiór obejmują Windows.
+
 Przegląd objął kod z gałęzi `develop` wraz z późniejszymi zmianami układów i IPC. Sprawdziłem podział siedmiu pakietów Rust, przepływ od zdarzeń i poleceń do Win32, zapis układu, obsługę pulpitów, IPC, watcher, skrypty PowerShell oraz CI i pakowanie. Szczegółowy przegląd skoncentrowałem na ścieżkach, które mogą zgubić okno, geometrię lub fokus.
 
 Przebudowę warto prowadzić małymi zmianami, od testów regresji i granicy między modelem a systemem. Przed przeniesieniem logiki należy utrwalić zachowanie BSP i zwykłego tilingu, blokad układu, przypisań, Praca/Gry, starych plików YAML i zapisów układu oraz odpowiedzi IPC używanych przez zewnętrzne klienty.
@@ -29,20 +31,20 @@ Przebudowę warto prowadzić małymi zmianami, od testów regresji i granicy mi�
 
 | Etap | Zadanie | Zakres i warunek ukończenia |
 | --- | --- | --- |
-| 0 · Baza | **T01 · Lokalne uruchamianie testów** | **Zakończone.** Windows uruchamia cały workspace. Zakres macOS jest podany w poleceniu poniżej. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. [Oba runnery zaliczone](https://github.com/mapano/glazewm/actions/runs/46401490714). |
+| 0 · Baza | **T01 · Lokalne uruchamianie testów** | **Zakończone.** Na Windows uruchamiamy cały workspace. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. [Oba runnery zaliczone](https://github.com/mapano/glazewm/actions/runs/46401490714). |
 | 0 · Baza | **T02 · Fixture rzeczywistej sesji** | Skrypty przyjmują ścieżkę do zbudowanego CLI i korzystają z tymczasowego profilu WM oraz własnych okien. Scenariusz zamyka fixture i zachowuje raport także po niepowodzeniu. Oddzielnie uruchamia się opóźnione przyjęcie okna, Praca/Gry i odzyskanie po awarii. |
 | 0 · Baza | **T03 · Sprawdzalny rdzeń na macOS** | **Zakończone.** Makiety macOS nie tworzą obiektów AppKit ani AX. Testy modelu i IPC działają także na macOS, a osobne przypadki sprawdzają ukrywanie przez DWM na Windows i przesuwanie okna poza widoczny obszar na macOS. Testy pakietu `wm` przeszły na macOS Intel. Kompilacja przeszła też dla Apple Silicon. [Zaliczony przebieg](https://github.com/mapano/glazewm/actions/runs/46408816262). |
 | 1 · Model | **T04 · Jedno API modyfikacji drzewa** | **Zakończone.** Wspólne API sprawdza rodzica i aktualizuje połączenia, kolejność fokusu oraz proporcje. Regresje obejmują podmianę jedynego dziecka splitu, grupę 130 okien, blokadę układu, zagnieżdżone BSP i odrzucenie błędnego ruchu bez zmiany drzewa. Lokalnie na Windows przeszło 176 testów, dwa benchmarki release i test konfiguracji przypisań gier. [Testy CI zaliczone na Windows i macOS Intel](https://github.com/mapano/glazewm/actions/runs/46412006063). |
 | 1 · Model | **T05 · Granica zatwierdzania i efektów** | **Zakończone.** Odrzucenie transakcji modelu zwraca `success: false`. Zatwierdzona operacja zwraca `success: true`, a przy zaległej synchronizacji także `data.syncPending: true`. `query layout-status` pokazuje bieżący stan. GlazeWM automatycznie ponawia efekty natywne. Regresje sprawdzają układ, konfigurację, zdarzenia i historię po odrzuceniu, zatwierdzeniu oraz ponowieniu. Lokalnie na Windows przeszło 181 testów i oba benchmarki release. [Testy CI zaliczone na Windows i macOS Intel](https://github.com/mapano/glazewm/actions/runs/46882400420). |
 | 1 · Model | **T06 · Zapis układu i przywracanie** | Wydzielić schemat, dopasowanie tożsamości, plan przywrócenia i zapis pliku. Testy obejmują stare wersje, konflikt tożsamości, opóźnione okno, nieznany monitor i awarię zapisu przed podmianą. Stary zapis daje ten sam układ w testach przed i po refaktoryzacji. |
-| 2 · Platforma | **T07 · Wykonawca efektów natywnych** | Rozdzielić plan widoczności, geometrii i fokusu od wywołań Win32 i macOS. Zostawić jeden mechanizm generacji i ponowień na operację. Testy przechodzą przez tę samą logikę przy opóźnionym, starym i błędnym potwierdzeniu oraz zmianie pulpitu w trakcie operacji. |
+| 2 · Platforma | **T07 · Wykonawca efektów natywnych** | Rozdzielić plan widoczności, geometrii i fokusu od wywołań Win32. Zostawić jeden mechanizm generacji i ponowień na operację. Testy przechodzą przez tę samą logikę przy opóźnionym, starym i błędnym potwierdzeniu oraz zmianie pulpitu w trakcie operacji. |
 | 2 · Platforma | **T08 · Cykl życia okna, monitorów i Praca/Gry** | Wydzielić klasyfikację i maszynę stanów dla przyjęcia, ukrycia, zniszczenia i powrotu okna. Dodać przypadki usuniętego pulpitu Praca, ponownego użycia uchwytu, odpięcia monitora podczas gry, zmiany DPI oraz cofnięcia ręcznego przypisania gry. Oczekiwania zweryfikować także na rzeczywistych oknach. |
 | 2 · Platforma | **T09 · Sprzątanie po zakończeniu i animacje** | Przejrzeć własność callbacków i uchwytów przy zatrzymaniu dispatchera. Watcher weryfikuje tożsamość przed odzyskaniem okna. Testy obejmują awarię WM, lukę w subskrypcji, powrót Explorera, wyłączoną animację i błąd kompozytora. |
 | 3 · Kontrakty | **T10 · Konfiguracja i edytor przypisań** | Użyć wspólnej walidacji i atomowego zapisu. Utrwalić kolejność i pierwszeństwo reguł, zgodność z pominiętą sekcją gier, poprawny YAML inline i blokowy oraz zachowanie ostatniej poprawnej konfiguracji po błędzie zapisu lub reloadu. |
 | 3 · Kontrakty | **T11 · CLI, IPC i watcher** | Utrwalić format argumentów, odpowiedzi i zdarzeń dla obecnych klientów. Rozdzielić transport od interpretacji poleceń. Dodać testy cytowanych nazw, zakończenia subskrypcji, równoległych odpowiedzi, ponownej synchronizacji po luce i zgodności ze starszymi wiadomościami. |
-| 4 · Wydanie | **T12 · Pomiary i pakowanie** | Zmierzyć liczbę wywołań systemowych, opóźnienie P95 przełączenia i czas bezczynnej pętli z tą samą konfiguracją przed i po. Przejrzeć Clippy i formatowanie osobno od zmian zachowania. W czystej sesji sprawdzić kompilację release, start z paczki, aktualizację i odinstalowanie. |
+| 4 · Wydanie | **T12 · Pomiary i pakowanie** | Zmierzyć liczbę wywołań systemowych, opóźnienie P95 przełączenia i czas bezczynnej pętli z tą samą konfiguracją przed i po. Przejrzeć Clippy i formatowanie osobno od zmian zachowania. W czystej sesji Windows sprawdzić kompilację release, start z paczki, aktualizację i odinstalowanie. |
 
-T02 i T03 można prowadzić równolegle. T04–T06 można wdrażać kolejno po T01. T07 powinno poprzedzić T08 i T09, żeby te scenariusze dało się zasymulować. Zgodność T10 i T11 należy potwierdzić przed T12.
+T07 powinno poprzedzić T08 i T09, żeby te scenariusze dało się zasymulować. Zgodność T10 i T11 należy potwierdzić przed T12.
 
 ## Jak ocenić zachowanie
 
@@ -53,9 +55,9 @@ T02 i T03 można prowadzić równolegle. T04–T06 można wdrażać kolejno po T
 | Fokus, widoczność, pauza | Opóźnione potwierdzenie nie przywraca starego fokusu ani układu. Jedna nieudana operacja nie anuluje pozostałych. Po wznowieniu model i widok systemu osiągają zgodny stan. |
 | Praca i Gry | Gra trafia na docelowy pulpit. Przydzielone okno robocze wraca we właściwe miejsce. Reload, focus event i sprzątanie po awarii nie ściągają okien pracy na pulpit gier. |
 | Konfiguracja, CLI i IPC | Poprawne starsze pliki i wiadomości działają. Błąd reloadu pozostawia ostatni poprawny stan. Po luce watcher pobiera snapshot i przyjmuje późniejsze zdarzenia. |
-| Wydanie | Wynik obejmuje lokalne testy modelu na Windows i macOS, osobny raport z sesji Windows oraz pomiary release z opisem sprzętu i konfiguracji. |
+| Wydanie | Wynik obejmuje lokalne testy modelu na Windows, osobny raport z sesji Windows oraz pomiary release z opisem sprzętu i konfiguracji. |
 
-## Wynik weryfikacji
+## Bazowy wynik weryfikacji
 
 | Sprawdzenie | Wynik lokalny |
 | --- | --- |
@@ -76,7 +78,7 @@ Pierwsza próba na runnerze Intel zakończyła się kodem 101. Szczegółowy bł
 
 ## Uruchamianie lokalne
 
-W trakcie developmentu uruchamiamy testy lokalnie. Odnośniki do GitHub Actions dokumentują wcześniejsze przebiegi.
+W trakcie prac uruchamiamy testy lokalnie na Windows. Odnośniki do GitHub Actions dokumentują wcześniejsze przebiegi.
 
 Na Windows:
 
@@ -88,9 +90,3 @@ cargo test -p wm-platform --locked nearest_display_on_live_desktop -- --ignored
 ```
 
 Ostatnia komenda wymaga sesji z widocznym oknem aplikacji. Skrypty [verify-game-desktop.ps1](../resources/scripts/verify-game-desktop.ps1) i [verify-delayed-admission.ps1](../resources/scripts/verify-delayed-admission.ps1) sterują prawdziwym pulpitem i używają aktywnej konfiguracji. Ich miejsce jest w osobnej sesji testowej po przygotowaniu T02.
-
-Na macOS uruchom testy pakietów obsługujących ten system.
-
-```sh
-cargo test --locked --no-fail-fast -p wm -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
-```
