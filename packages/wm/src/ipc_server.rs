@@ -246,7 +246,7 @@ impl IpcServer {
               "operationFailures":wm.state.layout_memory.sync_tasks.failures.iter().map(|((id, operation), f)| serde_json::json!({"windowId":id,"operation":format!("{operation:?}"),"desired":f.desired,"attempts":f.attempts,"phase":format!("{:?}",f.phase),"generation":f.generation,"setterCalls":f.attempts,"ackDeadlineInMs":f.deadline.map(|at| at.saturating_duration_since(std::time::Instant::now()).as_millis()),"exhausted":f.phase == crate::sync_tasks::Phase::Exhausted,"retryInMs":f.next_attempt.saturating_duration_since(std::time::Instant::now()).as_millis(),"error":f.error})).collect::<Vec<_>>(),
               "savePath":crate::layout_memory::LayoutMemory::path(config),
               "savePending":wm.state.layout_memory.dirty_since.is_some(),
-              "syncFailures":wm.state.layout_memory.sync_failures.iter().map(|(id, f)| serde_json::json!({"windowId":id,"attempts":f.attempts,"error":f.error})).collect::<Vec<_>>(),
+              "syncFailures":[],
               "lockedWorkspaces":wm.state.workspaces().iter().filter(|w| w.is_layout_locked()).map(|w| w.config().name).collect::<Vec<_>>()}
           }))
         }

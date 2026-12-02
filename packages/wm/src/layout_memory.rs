@@ -38,7 +38,6 @@ pub struct LayoutMemory {
   pub temporary: HashMap<String, TemporaryLayout>,
   pub deferred: Vec<DeferredLayout>,
   pub monitor_homes: HashMap<String, String>,
-  pub sync_failures: HashMap<Uuid, SyncFailure>,
   pub global_sync_failure: Option<SyncFailure>,
   pub undo:
     crate::shared::Shared<VecDeque<crate::shared::Shared<LayoutSnapshot>>>,

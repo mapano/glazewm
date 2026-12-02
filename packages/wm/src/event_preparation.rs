@@ -167,9 +167,9 @@ pub fn prepare(
                   | crate::sync_tasks::Phase::Exhausted
               )
               && task.desired
-                == format!(
-                  "{expected}:{:?}",
-                  config.hide_method_for(&window)
+                == crate::commands::general::visibility_key(
+                  expected,
+                  &config.hide_method_for(&window),
                 )
             {
               // These notifications belong to a transition; its poller

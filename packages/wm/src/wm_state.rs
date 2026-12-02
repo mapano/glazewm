@@ -95,7 +95,6 @@ impl WmState {
   pub(crate) fn has_pending_platform_sync(&self) -> bool {
     self.pending_sync.has_changes()
       || self.layout_memory.global_sync_failure.is_some()
-      || !self.layout_memory.sync_failures.is_empty()
       || !self.layout_memory.sync_tasks.failures.is_empty()
   }
 

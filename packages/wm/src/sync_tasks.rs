@@ -40,6 +40,12 @@ pub enum Phase {
   Superseded,
 }
 
+/// Whether the native setter ran or was deferred by a prerequisite.
+pub enum NativeAttempt {
+  Applied,
+  Deferred,
+}
+
 #[derive(Clone, Debug)]
 pub struct Completion {
   pub id: Uuid,
@@ -206,6 +212,7 @@ impl SyncTasks {
 
   /// Advances one async task. A successful setter is never reissued while
   /// awaiting acknowledgement; observation failures remain unknown.
+  #[cfg(test)]
   pub fn drive(
     &mut self,
     id: Uuid,
@@ -213,8 +220,34 @@ impl SyncTasks {
     desired: String,
     now: Instant,
     timeout: Duration,
-    mut observe: impl FnMut() -> anyhow::Result<bool>,
+    observe: impl FnOnce() -> anyhow::Result<bool>,
     set: impl FnOnce() -> anyhow::Result<()>,
+  ) -> bool {
+    self.drive_guarded(
+      id,
+      operation,
+      desired,
+      now,
+      timeout,
+      observe,
+      || true,
+      || set().map(|()| NativeAttempt::Applied),
+    )
+  }
+
+  /// Confirms or attempts a request only while its desktop still permits
+  /// native effects. Deferring a setter preserves its retry budget.
+  #[allow(clippy::too_many_arguments)]
+  pub fn drive_guarded(
+    &mut self,
+    id: Uuid,
+    operation: Operation,
+    desired: String,
+    now: Instant,
+    timeout: Duration,
+    observe: impl FnOnce() -> anyhow::Result<bool>,
+    still_allowed: impl FnOnce() -> bool,
+    set: impl FnOnce() -> anyhow::Result<NativeAttempt>,
   ) -> bool {
     let key = (id, operation);
     if self
@@ -254,7 +287,15 @@ impl SyncTasks {
       }
     }
     task.last_read = Some(now);
-    match observe() {
+    let observed = observe();
+    if !still_allowed() {
+      task.error =
+        "Native access deferred until the work desktop is available"
+          .into();
+      task.next_attempt = now + Duration::from_millis(50);
+      return false;
+    }
+    match observed {
       Ok(true) => {
         self.complete(key, Phase::Confirmed);
         return true;
@@ -289,15 +330,19 @@ impl SyncTasks {
         );
       return false;
     }
-    task.attempts += 1;
     match set() {
-      Ok(()) => {
+      Ok(NativeAttempt::Deferred) => {
+        task.next_attempt = now + Duration::from_millis(50);
+      }
+      Ok(NativeAttempt::Applied) => {
+        task.attempts += 1;
         task.phase = Phase::Waiting;
         task.started = Some(now);
         task.deadline = Some(now + timeout);
         task.next_attempt = now + Duration::from_millis(16);
       }
       Err(error) => {
+        task.attempts += 1;
         task.error = format!("Setter failed: {error:#}");
         task.phase = if task.attempts >= 5 {
           Phase::Exhausted

@@ -1,13 +1,15 @@
 #[cfg(target_os = "windows")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use wm_common::{
-  CursorJumpTrigger, DisplayState, HideCorner, HideMethod, UniqueExt,
-  WindowState, WmEvent,
+  CursorJumpTrigger, HideMethod, UniqueExt, WindowState, WmEvent,
 };
 #[cfg(target_os = "windows")]
-use wm_common::{WindowEffectConfig, WorkspaceSwitchAnimationRenderer};
+use wm_common::{
+  DisplayState, WindowEffectConfig, WorkspaceSwitchAnimationRenderer,
+};
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "windows")]
@@ -25,10 +27,25 @@ use crate::{
   wm_state::WmState,
 };
 
+mod effects;
+
+pub(crate) use effects::visibility_key;
+use effects::{
+  DesktopInterruption, DesktopScope, Executor, FocusTarget, NativeEffects,
+  OsEffects, WindowPlan,
+};
+
 pub fn platform_sync(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  let backed_off = state
+    .layout_memory
+    .global_sync_failure
+    .as_ref()
+    .is_some_and(|failure| {
+      failure.attempts >= 5 || failure.next_attempt > Instant::now()
+    });
   #[cfg(target_os = "windows")]
   {
     if let Err(error) = state
@@ -36,19 +53,16 @@ pub fn platform_sync(
       .refresh(&config.value.general.game_desktop)
     {
       state.game_desktop.report(&error);
+      return if backed_off {
+        Ok(())
+      } else {
+        finish_sync(Err(error), state)
+      };
     }
     if state.game_desktop.suspended {
       return Ok(());
     }
   }
-  let backed_off = state
-    .layout_memory
-    .global_sync_failure
-    .as_ref()
-    .is_some_and(|failure| {
-      failure.attempts >= 5
-        || failure.next_attempt > std::time::Instant::now()
-    });
   // Publish committed logical focus even while native work is in backoff.
   // An OS focus acknowledgement may arrive before the next retry and
   // clear needs_focus_update; it must not swallow the IPC notification.
@@ -86,7 +100,26 @@ pub fn platform_sync(
   }
   #[allow(unreachable_code)]
   {
-    let result = platform_sync_native(state, config);
+    let adapter = OsEffects(state.dispatcher.clone());
+    let scope = DesktopScope::Unrestricted;
+    #[cfg(target_os = "windows")]
+    let scope = if config.value.general.game_desktop.enabled {
+      DesktopScope::Work(state.game_desktop.home)
+    } else {
+      scope
+    };
+    let executor = Executor::new(&adapter, scope);
+    let result = platform_sync_native(state, config, &executor);
+    match executor.interruption() {
+      Some(DesktopInterruption::Unavailable(error)) => {
+        return finish_sync(Err(error), state)
+      }
+      #[cfg(target_os = "windows")]
+      Some(DesktopInterruption::Changed(current)) => {
+        state.game_desktop.observe_desktop(current)
+      }
+      _ => {}
+    }
     finish_sync(result, state)
   }
 }
@@ -98,6 +131,11 @@ pub fn retry_pending_sync(
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   if state.is_paused {
+    return Ok(());
+  }
+  #[cfg(target_os = "windows")]
+  if state.game_desktop.suspended {
+    // The game-desktop poller requests a redraw on return to Work.
     return Ok(());
   }
   let now = std::time::Instant::now();
@@ -129,22 +167,6 @@ pub fn retry_pending_sync(
         .remove(&(id, operation));
     }
   }
-  let redraw_due = state
-    .layout_memory
-    .sync_failures
-    .iter()
-    .filter(|(_, failure)| {
-      failure.attempts < 5 && failure.next_attempt <= now
-    })
-    .map(|(id, _)| *id)
-    .collect::<Vec<_>>();
-  for &id in &redraw_due {
-    if let Some(window) = state.container_by_id(id) {
-      state.pending_sync.queue_container_to_redraw(window);
-    } else {
-      state.layout_memory.sync_failures.remove(&id);
-    }
-  }
   let global_due = state
     .layout_memory
     .global_sync_failure
@@ -152,7 +174,7 @@ pub fn retry_pending_sync(
     .is_some_and(|failure| {
       failure.attempts < 5 && failure.next_attempt <= now
     });
-  if !redraw_due.is_empty() || !due.is_empty() || global_due {
+  if !due.is_empty() || global_due {
     platform_sync(state, config)?;
   }
   Ok(())
@@ -187,11 +209,19 @@ fn finish_sync(
 fn platform_sync_native(
   state: &mut WmState,
   config: &UserConfig,
+  executor: &Executor<'_, impl NativeEffects>,
 ) -> anyhow::Result<()> {
+  if !executor.allowed() {
+    return Ok(());
+  }
+  let now = Instant::now();
   // This is reached only after the native work-desktop guard. Reload
   // itself plans changes and never shows/cloaks/reorders work windows.
   #[cfg(target_os = "windows")]
   for (id, reset) in state.pending_sync.reload_resets().clone() {
+    if !executor.allowed() {
+      return Ok(());
+    }
     let Some(window) = state
       .container_by_id(id)
       .and_then(|container| container.as_window_container().ok())
@@ -237,16 +267,26 @@ fn platform_sync_native(
         .remove(&(window.id(), Operation::Minimize));
       continue;
     }
-    if state.layout_memory.sync_tasks.drive(
+    if state.layout_memory.sync_tasks.drive_guarded(
       window.id(),
       Operation::Minimize,
       "minimized".into(),
       std::time::Instant::now(),
       std::time::Duration::from_millis(250),
       || window.native().is_minimized().context("observe minimize"),
-      || window.native().minimize().context("minimize"),
+      || executor.allowed(),
+      || {
+        window
+          .native()
+          .minimize()
+          .context("minimize")
+          .map(|()| crate::sync_tasks::NativeAttempt::Applied)
+      },
     ) {
       state.pending_sync.acknowledge_minimize(window.id());
+    }
+    if executor.stopped() {
+      return Ok(());
     }
   }
   let focused_container =
@@ -263,35 +303,27 @@ fn platform_sync_native(
   if !state.pending_sync.containers_to_redraw().is_empty()
     || !state.pending_sync.workspaces_to_reorder().is_empty()
   {
-    redraw_containers(&focused_container, state, config)?;
+    redraw_containers(&focused_container, state, config, executor, now)?;
+    if executor.stopped() {
+      return Ok(());
+    }
     state.pending_sync.acknowledge_redraw();
   }
 
   if state.pending_sync.needs_focus_update() {
-    let id = focused_container.id();
-    state
-      .layout_memory
-      .sync_tasks
-      .retain_target(Operation::Focus, id);
-    if state.layout_memory.sync_tasks.drive(
-      id,
-      Operation::Focus,
-      id.to_string(),
-      std::time::Instant::now(),
-      std::time::Duration::from_millis(250),
-      || {
-        let observed = state.dispatcher.focused_window()?;
-        match focused_container.as_window_container() {
-          Ok(window) => Ok(observed == *window.native()),
-          Err(_) => Ok(observed.is_desktop_window()?),
-        }
-      },
-      || sync_focus(&focused_container, state.dispatcher.clone()),
+    let target = FocusTarget::from_container(&focused_container);
+    if executor.synchronize_focus(
+      focused_container.id(),
+      &target,
+      &mut state.layout_memory.sync_tasks,
+      now,
     ) {
       state.pending_sync.acknowledge_focus();
     }
   }
-
+  if !executor.allowed() {
+    return Ok(());
+  }
   if state.pending_sync.needs_cursor_jump()
     && config.value.general.cursor_jump.enabled
   {
@@ -315,6 +347,9 @@ fn platform_sync_native(
     let prev_effects_window = state.prev_effects_window.clone();
 
     if let Ok(window) = focused_container.as_window_container() {
+      if !executor.allowed() {
+        return Ok(());
+      }
       apply_window_effects(&window, true, config);
       state.prev_effects_window = Some(window.clone());
     } else {
@@ -335,6 +370,9 @@ fn platform_sync_native(
       .filter(|window| window.id() != focused_container.id());
 
     for window in unfocused_windows {
+      if !executor.allowed() {
+        return Ok(());
+      }
       apply_window_effects(&window, false, config);
     }
   }
@@ -344,117 +382,13 @@ fn platform_sync_native(
   Ok(())
 }
 
-/// Reads through an owned native handle, releasing the model borrow before
-/// acknowledging visibility. The reader is injectable without desktop
-/// APIs.
-fn reconcile_visibility(
-  window: &WindowContainer,
-  expected: bool,
-  read: impl FnOnce(&wm_platform::NativeWindow) -> wm_platform::Result<bool>,
-) {
-  let native = window.native().clone();
-  if let Ok(observed) = read(&native) {
-    if observed == expected {
-      window.set_display_state(if observed {
-        DisplayState::Shown
-      } else {
-        DisplayState::Hidden
-      });
-    }
-  }
-}
-
 #[cfg(test)]
-mod visibility_tests {
-  #[cfg(target_os = "windows")]
-  #[test]
-  fn resize_borders_do_not_trigger_redundant_geometry_setters() {
-    let (mut state, config, _, _, tiling, _) =
-      crate::layout_integration_tests::fixture();
-    let window: WindowContainer = tiling.into();
-    window.update_native_properties(|p| {
-      p.shadow_borders = wm_platform::RectDelta::new(
-        wm_platform::LengthValue::from_px(7),
-        wm_platform::LengthValue::from_px(0),
-        wm_platform::LengthValue::from_px(7),
-        wm_platform::LengthValue::from_px(7),
-      );
-    });
-    let visible_frame = window.to_rect().unwrap();
-    let outer_frame = visible_frame
-      .apply_delta(&window.total_border_delta().unwrap(), None);
-    let confirm = |rect: &Rect| {
-      geometry_rect_is_confirmed(
-        &window,
-        HideCorner::BottomLeft,
-        true,
-        &config,
-        rect,
-      )
-    };
-    assert!(
-      !confirm(&visible_frame).unwrap(),
-      "Old DWM read falsely rejected the correct layout"
-    );
-    assert!(confirm(&outer_frame).unwrap());
-    let wrong = Rect::from_xy(
-      outer_frame.x() + 3,
-      outer_frame.y(),
-      outer_frame.width(),
-      outer_frame.height(),
-    );
-    assert!(
-      !confirm(&wrong).unwrap(),
-      "Actual displacement must still be detected"
-    );
-    for _ in 0..100 {
-      assert!(state.layout_memory.sync_tasks.drive(
-        window.id(),
-        Operation::Geometry,
-        "same target".into(),
-        Instant::now(),
-        Duration::from_millis(500),
-        || confirm(&outer_frame),
-        || panic!("An already correct window must not be repositioned"),
-      ));
-    }
-    assert!(state.layout_memory.sync_tasks.failures.is_empty());
-  }
-  #[test]
-  fn alt_tab_minimize_does_not_trigger_geometry_or_restore() {
-    let window: WindowContainer = TilingWindow::mock().call().into();
-    window.update_native_properties(|p| p.is_minimized = false);
-    apply_geometry_if_allowed(&window, true, true, || {
-      panic!("An unprocessed native minimize must not be reversed")
-    })
-    .unwrap();
-    window.update_native_properties(|p| p.is_minimized = true);
-    apply_geometry_if_allowed(&window, false, true, || {
-      panic!("A hidden workspace must not restore a minimized window")
-    })
-    .unwrap();
-    let calls = std::cell::Cell::new(0);
-    apply_geometry_if_allowed(&window, true, true, || {
-      calls.set(calls.get() + 1);
-      Ok(())
-    })
-    .unwrap();
-    assert_eq!(
-      calls.get(),
-      1,
-      "Explicit restoration must remain possible"
-    );
-    window.update_native_properties(|p| p.is_minimized = false);
-    apply_geometry_if_allowed(&window, true, false, || {
-      calls.set(calls.get() + 1);
-      Ok(())
-    })
-    .unwrap();
-    assert_eq!(calls.get(), 2, "Normal geometry must remain possible");
-  }
+mod tests {
+  use super::*;
+  use crate::commands::container::detach_container;
+
   #[test]
   fn z_order_ignores_a_removed_workspace() {
-    use crate::commands::container::detach_container;
     let (mut state, _, one, two, _, _) =
       crate::layout_integration_tests::fixture();
     state.pending_sync.queue_workspace_to_reorder(one.clone());
@@ -463,8 +397,6 @@ mod visibility_tests {
       super::windows_to_bring_to_front(&two.into(), &state).unwrap();
     assert!(windows.is_empty());
   }
-  use super::*;
-  use crate::models::TilingWindow;
 
   #[test]
   fn geometry_ack_allows_only_one_pixel_per_edge() {
@@ -473,35 +405,7 @@ mod visibility_tests {
     assert!(!rect_matches(&Rect::from_xy(102, 200, 600, 400), &expected));
     assert!(!rect_matches(&Rect::from_xy(100, 200, 602, 400), &expected));
   }
-
-  #[test]
-  fn native_observation_releases_model_before_acknowledgement() {
-    let window: WindowContainer = TilingWindow::mock().call().into();
-    window.set_display_state(DisplayState::Showing);
-    reconcile_visibility(&window, true, |_| {
-      // This mutation also proves no model borrow survives in the reader.
-      window.set_has_pending_dpi_adjustment(false);
-      Ok(true)
-    });
-    assert_eq!(window.display_state(), DisplayState::Shown);
-    window.set_display_state(DisplayState::Hiding);
-    reconcile_visibility(&window, false, |_| Ok(false));
-    assert_eq!(window.display_state(), DisplayState::Hidden);
-  }
-
-  #[test]
-  fn failed_or_stale_observation_does_not_acknowledge_visibility() {
-    let window: WindowContainer = TilingWindow::mock().call().into();
-    window.set_display_state(DisplayState::Showing);
-    reconcile_visibility(&window, true, |_| Ok(false));
-    assert_eq!(window.display_state(), DisplayState::Showing);
-    reconcile_visibility(&window, true, |_| {
-      Err(wm_platform::Error::ChannelSend)
-    });
-    assert_eq!(window.display_state(), DisplayState::Showing);
-  }
 }
-
 /// Confirms all four edges with only the allowed pixel rounding tolerance.
 pub(crate) fn rect_matches(actual: &Rect, expected: &Rect) -> bool {
   [
@@ -512,114 +416,6 @@ pub(crate) fn rect_matches(actual: &Rect, expected: &Rect) -> bool {
   ]
   .iter()
   .all(|delta| delta.abs() <= 1)
-}
-
-/// Observes the actual geometry; no setters are performed while waiting.
-fn geometry_is_confirmed(
-  window: &WindowContainer,
-  corner: HideCorner,
-  visible: bool,
-  config: &UserConfig,
-) -> anyhow::Result<bool> {
-  if window.state() == WindowState::Minimized {
-    return Ok(window.native().is_minimized()?);
-  }
-  if window.native().is_minimized()? {
-    return Ok(false);
-  }
-  let expected_maximized = matches!(window.state(), WindowState::Fullscreen(state) if state.maximized);
-  #[cfg(target_os = "windows")]
-  let expected_maximized = expected_maximized
-    && window
-      .native()
-      .has_window_style(wm_platform::WS_MAXIMIZEBOX);
-  if window.native().is_maximized()? != expected_maximized {
-    return Ok(false);
-  }
-  // SetWindowPos receives outer window bounds, including invisible resize
-  // borders. DWM's visible frame is not comparable with that target.
-  #[cfg(target_os = "windows")]
-  let actual = window.native().frame_with_shadows()?;
-  #[cfg(not(target_os = "windows"))]
-  let actual = window.native().frame()?;
-  geometry_rect_is_confirmed(window, corner, visible, config, &actual)
-}
-
-/// Compares a native outer rectangle with the exact geometry setter
-/// target.
-fn geometry_rect_is_confirmed(
-  window: &WindowContainer,
-  corner: HideCorner,
-  visible: bool,
-  config: &UserConfig,
-  actual: &Rect,
-) -> anyhow::Result<bool> {
-  let mut expected = window
-    .to_rect()?
-    .apply_delta(&window.total_border_delta()?, None);
-  if config.hide_method_for(&window) == HideMethod::PlaceInCorner
-    && !visible
-  {
-    let monitor = window
-      .monitor()
-      .context("No monitor")?
-      .native_properties()
-      .working_area;
-    let frame = window.native_properties().frame;
-    let x = match corner {
-      HideCorner::BottomLeft => monitor.left + 1 - frame.width(),
-      HideCorner::BottomRight => monitor.right - 1,
-    };
-    expected =
-      Rect::from_xy(x, monitor.bottom - 1, frame.width(), frame.height());
-  }
-  if window.active_drag().is_some() {
-    return Ok(
-      (actual.width() as i64 - expected.width() as i64).abs() <= 1
-        && (actual.height() as i64 - expected.height() as i64).abs() <= 1,
-    );
-  }
-  let confirmed = rect_matches(actual, &expected);
-  if !confirmed {
-    tracing::debug!(window_id = %window.id(), process = %window.native_properties().process_name,
-      ?actual, ?expected, borders = ?window.total_border_delta()?,
-      "Native geometry differs from committed layout");
-  }
-  Ok(confirmed)
-}
-
-fn sync_focus(
-  focused_container: &Container,
-  dispatcher: wm_platform::Dispatcher,
-) -> anyhow::Result<()> {
-  let native_window = focused_container.as_window_container().ok();
-
-  // Sets focus to the appropriate target:
-  // - If the container is a window, focuses that window.
-  // - If the container is a workspace, "resets" focus by focusing the
-  //   desktop window.
-  //
-  // In either case, a `PlatformEvent::WindowFocused` event is subsequently
-  // triggered.
-  let result = if let Some(window) = native_window {
-    anyhow::ensure!(
-      window.workspace().is_some_and(|w| w.is_displayed()),
-      "Focus target workspace is not displayed"
-    );
-    anyhow::ensure!(
-      window.native().is_visible()?,
-      "Focus target visibility is not confirmed"
-    );
-    tracing::info!("Setting focus to window: {window}");
-    window.native().focus()
-  } else {
-    tracing::info!("Setting focus to the desktop window.");
-    dispatcher.reset_focus()
-  };
-
-  result.context("Failed to set focus")?;
-
-  Ok(())
 }
 
 /// Finds windows that should be brought to the top of their workspace's
@@ -691,6 +487,8 @@ fn redraw_containers(
   focused_container: &Container,
   state: &mut WmState,
   config: &UserConfig,
+  executor: &Executor<'_, impl NativeEffects>,
+  now: Instant,
 ) -> anyhow::Result<()> {
   let windows_to_redraw = state.windows_to_redraw();
   let windows_to_bring_to_front =
@@ -839,6 +637,9 @@ fn redraw_containers(
     // of a window. See `NativeWindow::raise` for more details.
     #[cfg(target_os = "windows")]
     if should_bring_to_front {
+      if !executor.allowed() {
+        return Ok(());
+      }
       tracing::info!("Updating window z-order: {window}");
 
       state.layout_memory.sync_tasks.execute(
@@ -856,97 +657,24 @@ fn redraw_containers(
       continue;
     }
 
-    // Transition display state depending on whether window will be
-    // shown or hidden.
-    window.set_display_state(
-      match (window.display_state(), workspace.is_displayed()) {
-        (DisplayState::Hidden | DisplayState::Hiding, true) => {
-          DisplayState::Showing
-        }
-        (DisplayState::Shown | DisplayState::Showing, false) => {
-          DisplayState::Hiding
-        }
-        _ => window.display_state(),
-      },
-    );
-
-    let is_visible = matches!(
-      window.display_state(),
-      DisplayState::Showing | DisplayState::Shown
-    );
-
-    let desired = format!(
-      "{:?}:{:?}:{:?}:{is_visible}:{:?}",
-      window.to_rect(),
-      window.state(),
+    let is_visible = workspace.is_displayed();
+    let hide_method = config.hide_method_for(window);
+    let plan = WindowPlan::build(
+      window,
+      is_visible,
+      *hide_corner,
+      hide_method,
       z_order,
-      config.hide_method_for(&window)
     );
-    if window.state() == WindowState::Minimized {
-      state
-        .layout_memory
-        .sync_tasks
-        .cancel(window.id(), Operation::Geometry);
+    executor.synchronize_window(
+      window,
+      &plan,
+      &mut state.layout_memory.sync_tasks,
+      now,
+    );
+    if executor.stopped() {
+      return Ok(());
     }
-    if window.state() != WindowState::Minimized
-      && state.layout_memory.sync_tasks.drive(
-        window.id(),
-        Operation::Geometry,
-        desired,
-        std::time::Instant::now(),
-        std::time::Duration::from_millis(500),
-        || geometry_is_confirmed(window, *hide_corner, is_visible, config),
-        || {
-          reposition_window(
-            window,
-            *hide_corner,
-            &z_order,
-            is_visible,
-            config,
-          )
-          .context("geometry/restore")
-        },
-      )
-    {
-      window.set_has_pending_dpi_adjustment(false);
-    }
-
-    // Visibility can complete even when geometry fails.
-    #[cfg(target_os = "windows")]
-    if config.hide_method_for(&window) != HideMethod::PlaceInCorner {
-      if state.layout_memory.sync_tasks.drive(
-        window.id(),
-        Operation::Visibility,
-        format!("{is_visible}:{:?}", config.hide_method_for(&window)),
-        std::time::Instant::now(),
-        std::time::Duration::from_millis(250),
-        || {
-          Ok(
-            window.native().is_visible().context("read visibility")?
-              == is_visible,
-          )
-        },
-        || {
-          let native = window.native().clone();
-          tracing::info!(window_id = %window.id(), process = %window.native_properties().process_name,
-            visible = is_visible, method = ?config.hide_method_for(&window),
-            "Applying native window visibility");
-          if config.hide_method_for(&window) == HideMethod::Cloak {
-            native.set_cloaked(!is_visible).context("set cloak")
-          } else if is_visible {
-            native.set_cloaked(false).context("clear cloak before show")?;
-            native.show().context("show")
-          } else {
-            native.hide().context("hide")?;
-            native.set_cloaked(false).context("clear cloak after hide")
-          }
-        },
-      ) {
-        reconcile_visibility(window, is_visible, |_| Ok(is_visible));
-      }
-    } // Whether the window is either transitioning to or from fullscreen.
-      // TODO: This check can be improved since `prev_state` can be
-      // fullscreen without it needing to be marked as not fullscreen.
     #[cfg(target_os = "windows")]
     {
       let is_transitioning_fullscreen =
@@ -956,7 +684,7 @@ fn redraw_containers(
           _ => false,
         };
 
-      if is_transitioning_fullscreen {
+      if is_transitioning_fullscreen && executor.allowed() {
         if let Err(err) = window.native().mark_fullscreen(matches!(
           window.state(),
           WindowState::Fullscreen(_)
@@ -973,6 +701,7 @@ fn redraw_containers(
     #[cfg(target_os = "windows")]
     if config.hide_method_for(&window) == HideMethod::Cloak
       && !config.value.general.show_all_in_taskbar
+      && executor.allowed()
     {
       if let Err(err) = window.native().set_taskbar_visibility(is_visible)
       {
@@ -982,7 +711,9 @@ fn redraw_containers(
   }
 
   #[cfg(target_os = "windows")]
-  start_workspace_slide_overlays(slide_overlays, state, config);
+  if !slide_overlays.is_empty() && executor.allowed() {
+    start_workspace_slide_overlays(slide_overlays, state, config);
+  }
 
   Ok(())
 }
@@ -1316,175 +1047,6 @@ fn workspace_config_index(
     .workspaces
     .iter()
     .position(|workspace| workspace.name == workspace_name)
-}
-
-fn reposition_window(
-  window: &WindowContainer,
-  hide_corner: HideCorner,
-  // LINT: `z_order` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-  z_order: &WindowZOrder,
-  is_visible: bool,
-  config: &UserConfig,
-) -> anyhow::Result<()> {
-  let native_minimized = window.native().is_minimized()?;
-  apply_geometry_if_allowed(window, is_visible, native_minimized, || {
-    reposition_window_inner(
-      window,
-      hide_corner,
-      z_order,
-      is_visible,
-      config,
-    )
-  })
-}
-
-/// Defers geometry when an application minimized itself before its event
-/// reached the model. Only an already-observed minimize followed by a
-/// visible non-minimized target authorizes restoring the window.
-fn apply_geometry_if_allowed(
-  window: &WindowContainer,
-  is_visible: bool,
-  native_minimized: bool,
-  apply: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-  if native_minimized
-    && (!window.native_properties().is_minimized
-      || !is_visible
-      || window.state() == WindowState::Minimized)
-  {
-    tracing::debug!(window_id = %window.id(), "Deferred geometry for minimized window");
-    return Ok(());
-  }
-  apply()
-}
-
-/// Applies geometry after checking for an asynchronous native minimize.
-fn reposition_window_inner(
-  window: &WindowContainer,
-  hide_corner: HideCorner,
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-  z_order: &WindowZOrder,
-  is_visible: bool,
-  config: &UserConfig,
-) -> anyhow::Result<()> {
-  let rect = window
-    .to_rect()?
-    .apply_delta(&window.total_border_delta()?, None);
-
-  tracing::info!(window_id = %window.id(), process = %window.native_properties().process_name,
-    state = ?window.state(), visible = is_visible, target = ?rect,
-    "Applying native window geometry");
-
-  // For `HideMethod::PlaceInCorner`, we need to reposition hidden windows
-  // to the corner of the monitor.
-  if config.hide_method_for(&window) == HideMethod::PlaceInCorner
-    && !is_visible
-  {
-    const VISIBLE_SLIVER: i32 = 1;
-
-    let monitor_rect = window
-      .monitor()
-      .context("No monitor.")?
-      .native_properties()
-      .working_area;
-
-    let frame = window.native_properties().frame;
-
-    let position_y = monitor_rect.bottom - VISIBLE_SLIVER;
-    let position_x = match hide_corner {
-      HideCorner::BottomLeft => {
-        monitor_rect.left + VISIBLE_SLIVER - frame.width()
-      }
-      HideCorner::BottomRight => monitor_rect.right - VISIBLE_SLIVER,
-    };
-
-    // Even though the window size is unchanged, `NativeWindow::set_frame`
-    // is used instead of `NativeWindow::reposition` because the latter
-    // resulted in occasional incorrect positionings on macOS.
-    window.native().set_frame(&Rect::from_xy(
-      position_x,
-      position_y,
-      frame.width(),
-      frame.height(),
-    ))?;
-
-    return Ok(());
-  }
-
-  if window.active_drag().is_some() {
-    window.native().resize(rect.width(), rect.height())?;
-  } else {
-    #[cfg(target_os = "macos")]
-    window.native().set_frame(&rect)?;
-
-    #[cfg(target_os = "windows")]
-    {
-      use wm_platform::{
-        SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOCOPYBITS, SWP_NOSENDCHANGING, WS_MAXIMIZEBOX,
-      };
-
-      // Restore window if it's minimized/maximized and shouldn't be. This
-      // is needed to be able to move and resize it.
-      let should_restore = match &window.state() {
-        // Need to restore window if transitioning from maximized
-        // fullscreen to non-maximized fullscreen.
-        WindowState::Fullscreen(fullscreen) => {
-          window.native().is_minimized()?
-            || (!fullscreen.maximized && window.native().is_maximized()?)
-        }
-        // No need to restore window if it'll be minimized. Transitioning
-        // from maximized to minimized works without having to
-        // restore.
-        WindowState::Minimized => false,
-        _ => {
-          window.native().is_minimized()?
-            || window.native().is_maximized()?
-        }
-      };
-
-      if should_restore {
-        // Restoring to position has the same effect as `ShowWindow` with
-        // `SW_RESTORE`, but doesn't cause a flicker.
-        window.native().restore(Some(&rect))?;
-      }
-
-      let mut swp_flags = SWP_NOACTIVATE
-        | SWP_NOCOPYBITS
-        | SWP_NOSENDCHANGING
-        | SWP_ASYNCWINDOWPOS;
-
-      match &window.state() {
-        WindowState::Minimized => {
-          if !window.native().is_minimized()? {
-            window.native().minimize()?;
-          }
-        }
-        WindowState::Fullscreen(fullscreen)
-          if fullscreen.maximized
-            && window.native().has_window_style(WS_MAXIMIZEBOX) =>
-        {
-          if !window.native().is_maximized()? {
-            window.native().maximize()?;
-          }
-
-          window.native().set_window_pos(z_order, &rect, swp_flags)?;
-        }
-        _ => {
-          swp_flags |= SWP_FRAMECHANGED;
-
-          window.native().set_window_pos(z_order, &rect, swp_flags)?;
-
-          // DPI changes may complete asynchronously. The geometry task
-          // observes the result and retries after its acknowledgement
-          // deadline instead of issuing a second unaccounted-for setter.
-        }
-      }
-    }
-  }
-
-  Ok(())
 }
 
 fn jump_cursor(

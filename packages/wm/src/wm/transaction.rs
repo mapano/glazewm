@@ -198,12 +198,6 @@ fn synchronize_committed(
           .as_ref()
           .map(|failure| failure.error.clone())
       }));
-      record.sync_errors.extend(
-        memory
-          .sync_failures
-          .values()
-          .map(|failure| failure.error.clone()),
-      );
       record
         .sync_errors
         .extend(memory.sync_tasks.failures.iter().map(

@@ -83,7 +83,7 @@ impl GameDesktopState {
   }
 
   /// Tracks selection without changing the anchored work desktop.
-  fn observe_desktop(&mut self, current: u128) {
+  pub(crate) fn observe_desktop(&mut self, current: u128) {
     let was_suspended = self.suspended;
     let was_on_games = self.on_games;
     self.on_games = self.games == Some(current);
