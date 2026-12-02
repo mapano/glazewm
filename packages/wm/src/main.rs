@@ -221,7 +221,7 @@ async fn start_wm(
       _ = layout_tick.tick() => {
         wm.unmanaged_event_summary.flush(std::time::Instant::now());
         #[cfg(target_os = "windows")]
-        crate::commands::general::advance_workspace_animation(&mut wm.state);
+        crate::commands::general::advance_workspace_animation(&mut wm.state, &config);
         #[cfg(target_os = "windows")]
         if !wm.state.is_paused && !wm.state.game_desktop.suspended && last_preview.elapsed() >= Duration::from_millis(32) {
           crate::events::update_drop_preview(&mut wm.state, &config);
@@ -364,6 +364,10 @@ async fn start_wm(
   }
 
   tracing::info!("Window manager shutting down.");
+  drop(keybinding_listener);
+  drop(mouse_listener);
+  drop(display_listener);
+  drop(window_listener);
   wm.cleanup(&mut config, &mut ipc_server);
 
   Ok(())
@@ -384,6 +388,7 @@ fn start_watcher_process() -> anyhow::Result<tokio::process::Child, Error>
     .join("glazewm-watcher");
 
   Command::new(&watcher_path)
+    .env("GLAZEWM_WATCHED_PID", process::id().to_string())
     .spawn()
     .context("Failed to start watcher process.")
 }

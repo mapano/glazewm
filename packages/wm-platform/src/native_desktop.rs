@@ -106,31 +106,37 @@ pub fn remember_window_desktop(
   window: &NativeWindow,
   owner: u128,
 ) -> crate::Result<()> {
+  write_window_tag(window, "GlazeWM.NativeDesktop.v1", owner)
+}
+
+pub(crate) fn write_window_tag(
+  window: &NativeWindow,
+  key: &str,
+  value: u128,
+) -> crate::Result<()> {
   use windows::{
     core::PCWSTR,
     Win32::{
       Foundation::{HANDLE, HWND},
-      UI::WindowsAndMessaging::{RemovePropW, SetPropW},
+      UI::WindowsAndMessaging::SetPropW,
     },
   };
   let hwnd = HWND(window.id().0);
-  if owner == 0 {
+  if value == 0 {
     return Err(crate::Error::Platform(
-      "Cannot remember an empty desktop owner.".into(),
+      "Cannot store an empty window tag.".into(),
     ));
   }
-  if remembered_window_desktop(window) == Some(owner) {
+  if read_window_tag(window, key) == Some(value) {
     return Ok(());
   }
-  let valid = ownership_property(8);
+  let valid = tag_property(key, 8);
   // Invalidate first: interrupted/failed writes must never publish a
   // partial ID.
-  unsafe {
-    let _ = RemovePropW(hwnd, PCWSTR(valid.as_ptr()));
-  }
+  remove_window_tag(window, key);
   for index in 0..8 {
-    let name = ownership_property(index);
-    let part = ((owner >> (index * 16)) & 0xffff) as isize + 1;
+    let name = tag_property(key, index);
+    let part = ((value >> (index * 16)) & 0xffff) as isize + 1;
     // SAFETY: Names are live NUL-terminated buffers. Values are integer
     // tags, not owned handles; no allocation is attached to another
     // process.
@@ -144,8 +150,8 @@ pub fn remember_window_desktop(
   Ok(())
 }
 
-fn ownership_property(index: usize) -> Vec<u16> {
-  format!("GlazeWM.NativeDesktop.v1.{index}")
+fn tag_property(key: &str, index: usize) -> Vec<u16> {
+  format!("{key}.{index}")
     .encode_utf16()
     .chain(Some(0))
     .collect()
@@ -154,12 +160,30 @@ fn ownership_property(index: usize) -> Vec<u16> {
 pub(crate) fn remembered_window_desktop(
   window: &NativeWindow,
 ) -> Option<u128> {
+  read_window_tag(window, "GlazeWM.NativeDesktop.v1")
+}
+
+pub(crate) fn remove_window_tag(window: &NativeWindow, key: &str) {
+  use windows::{
+    core::PCWSTR,
+    Win32::{Foundation::HWND, UI::WindowsAndMessaging::RemovePropW},
+  };
+  let valid = tag_property(key, 8);
+  unsafe {
+    let _ = RemovePropW(HWND(window.id().0), PCWSTR(valid.as_ptr()));
+  }
+}
+
+pub(crate) fn read_window_tag(
+  window: &NativeWindow,
+  key: &str,
+) -> Option<u128> {
   use windows::{
     core::PCWSTR,
     Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetPropW},
   };
   let read = |index| {
-    let name = ownership_property(index);
+    let name = tag_property(key, index);
     // SAFETY: Read-only lookup on the supplied HWND with a live string
     // buffer.
     unsafe { GetPropW(HWND(window.id().0), PCWSTR(name.as_ptr())).0 }

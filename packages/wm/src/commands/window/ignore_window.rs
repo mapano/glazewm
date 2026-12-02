@@ -1,5 +1,5 @@
 use anyhow::Context;
-use wm_common::WindowState;
+use wm_common::{WindowState, WmEvent};
 
 use crate::{
   commands::container::{
@@ -95,5 +95,10 @@ pub fn ignore_window(
       .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
   }
 
+  state.emit_event(WmEvent::WindowUnmanaged {
+    unmanaged_id: window.id(),
+    #[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)]
+    unmanaged_handle: window.native().id().0 as isize,
+  });
   Ok(())
 }

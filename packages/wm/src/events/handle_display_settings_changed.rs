@@ -33,6 +33,8 @@ pub fn handle_display_settings_changed(
   displays: DisplaySnapshot,
 ) -> anyhow::Result<()> {
   tracing::info!("Display settings changed.");
+  #[cfg(target_os = "windows")]
+  state.cancel_overlays();
 
   let mut pending_monitors = state.monitors();
   let mut unmatched_displays = displays;

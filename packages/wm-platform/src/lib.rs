@@ -80,6 +80,8 @@ pub mod test_utils;
 pub use dispatcher::*;
 #[cfg(target_os = "windows")]
 mod native_desktop;
+#[cfg(target_os = "windows")]
+mod window_recovery;
 pub use display::*;
 pub use display_listener::*;
 pub use error::*;
@@ -94,6 +96,8 @@ pub use platform_event::*;
 pub use single_instance::*;
 pub use thread_bound::*;
 pub use window_listener::*;
+#[cfg(target_os = "windows")]
+pub use window_recovery::*;
 // TODO: Avoid exposing `windows` crate types in the public API.
 #[cfg(target_os = "windows")]
 pub use windows::Win32::UI::WindowsAndMessaging::{

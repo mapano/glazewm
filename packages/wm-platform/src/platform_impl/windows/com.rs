@@ -55,8 +55,7 @@ impl ComInit {
       },
     );
 
-    let taskbar_list =
-      unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_SERVER) }.ok();
+    let taskbar_list = new_taskbar_list();
 
     Self {
       service_provider,
@@ -106,8 +105,7 @@ impl ComInit {
       });
 
     // Re-create the taskbar list.
-    self.taskbar_list =
-      unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_SERVER) }.ok();
+    self.taskbar_list = new_taskbar_list();
   }
 
   /// Executes a COM operation, refreshing interfaces on failure and
@@ -123,6 +121,15 @@ impl ComInit {
       self.refresh();
       op(self)
     }
+  }
+}
+
+fn new_taskbar_list() -> Option<ITaskbarList2> {
+  unsafe {
+    let list: ITaskbarList2 =
+      CoCreateInstance(&TaskbarList, None, CLSCTX_SERVER).ok()?;
+    list.HrInit().ok()?;
+    Some(list)
   }
 }
 

@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::cell::RefCell;
 
 use tokio::sync::mpsc;
 use windows::Win32::{
@@ -21,7 +21,7 @@ use crate::{Dispatcher, WindowEvent, WindowId};
 
 thread_local! {
   /// Sender for window events. For use with hook procedure.
-  static EVENT_TX: OnceLock<mpsc::UnboundedSender<WindowEvent>> = const { OnceLock::new() };
+  static EVENT_TX: RefCell<Option<mpsc::UnboundedSender<WindowEvent>>> = const { RefCell::new(None) };
 }
 
 /// Platform-specific implementation of [`WindowEventNotification`].
@@ -33,7 +33,21 @@ pub struct WindowEventNotificationInner {
 /// Platform-specific implementation of [`WindowListener`].
 #[derive(Debug)]
 pub(crate) struct WindowListener {
-  hook_handles: Vec<HWINEVENTHOOK>,
+  registration: Option<usize>,
+  dispatcher: Dispatcher,
+}
+
+struct WindowHooks(Vec<HWINEVENTHOOK>);
+
+impl Drop for WindowHooks {
+  fn drop(&mut self) {
+    EVENT_TX.with(|sender| sender.take());
+    for handle in self.0.drain(..) {
+      if !unsafe { UnhookWinEvent(handle) }.as_bool() {
+        tracing::warn!("Failed to unregister a Windows event hook");
+      }
+    }
+  }
 }
 
 impl WindowListener {
@@ -42,23 +56,28 @@ impl WindowListener {
     event_tx: mpsc::UnboundedSender<WindowEvent>,
     dispatcher: &Dispatcher,
   ) -> crate::Result<Self> {
-    let hook_handles = dispatcher.dispatch_sync(move || {
-      EVENT_TX.with(|lock| lock.set(event_tx)).map_err(|_| {
-        crate::Error::Platform(
-          "Window event sender already set.".to_string(),
-        )
-      })?;
-
-      Self::hook_win_events()
+    let owner = dispatcher.clone();
+    let registration = dispatcher.dispatch_sync(move || {
+      if EVENT_TX.with(|sender| sender.borrow().is_some()) {
+        return Err(crate::Error::Platform(
+          "Window event sender already set.".into(),
+        ));
+      }
+      EVENT_TX.with(|sender| sender.replace(Some(event_tx)));
+      let hooks = Self::hook_win_events()?;
+      owner.retain_event_loop_resource(hooks)
     })??;
 
-    Ok(Self { hook_handles })
+    Ok(Self {
+      registration: Some(registration),
+      dispatcher: dispatcher.clone(),
+    })
   }
 
   /// Implements [`WindowListener::terminate`].
   pub(crate) fn terminate(&mut self) {
-    for handle in self.hook_handles.drain(..) {
-      let _ = unsafe { UnhookWinEvent(handle) };
+    if let Some(registration) = self.registration.take() {
+      let _ = self.dispatcher.release_event_loop_resource(registration);
     }
   }
 
@@ -66,7 +85,7 @@ impl WindowListener {
   ///
   /// Separate hooks are created per event range, which is more performant
   /// than a single hook covering all events.
-  fn hook_win_events() -> crate::Result<Vec<HWINEVENTHOOK>> {
+  fn hook_win_events() -> crate::Result<WindowHooks> {
     let event_ranges = [
       (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
       (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -76,31 +95,30 @@ impl WindowListener {
       (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ];
 
-    event_ranges
-      .iter()
-      .try_fold(Vec::new(), |mut handles, (min, max)| {
-        // Create a window hook for the event range.
-        let hook_handle = unsafe {
-          SetWinEventHook(
-            *min,
-            *max,
-            None,
-            Some(Self::window_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-          )
-        };
+    let mut hooks = WindowHooks(Vec::new());
+    for (min, max) in event_ranges {
+      // Create a window hook for the event range.
+      let hook_handle = unsafe {
+        SetWinEventHook(
+          min,
+          max,
+          None,
+          Some(Self::window_event_proc),
+          0,
+          0,
+          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+      };
 
-        if hook_handle.is_invalid() {
-          return Err(crate::Error::Platform(
-            "Failed to set window event hook.".to_string(),
-          ));
-        }
+      if hook_handle.is_invalid() {
+        return Err(crate::Error::Platform(
+          "Failed to set window event hook.".to_string(),
+        ));
+      }
 
-        handles.push(hook_handle);
-        Ok(handles)
-      })
+      hooks.0.push(hook_handle);
+    }
+    Ok(hooks)
   }
 
   /// Callback passed to `SetWinEventHook`.
@@ -125,7 +143,8 @@ impl WindowListener {
       return;
     }
 
-    let Some(event_tx) = EVENT_TX.with(|lock| lock.get().cloned()) else {
+    let Some(event_tx) = EVENT_TX.with(|sender| sender.borrow().clone())
+    else {
       return;
     };
 

@@ -1,5 +1,3 @@
-#[cfg(target_os = "windows")]
-use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -7,9 +5,7 @@ use wm_common::{
   CursorJumpTrigger, HideMethod, UniqueExt, WindowState, WmEvent,
 };
 #[cfg(target_os = "windows")]
-use wm_common::{
-  DisplayState, WindowEffectConfig, WorkspaceSwitchAnimationRenderer,
-};
+use wm_common::{DisplayState, WindowEffectConfig};
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "windows")]
@@ -27,6 +23,8 @@ use crate::{
   wm_state::WmState,
 };
 
+#[cfg(target_os = "windows")]
+mod animation;
 mod effects;
 
 pub(crate) use effects::visibility_key;
@@ -556,26 +554,12 @@ fn redraw_containers(
   }
 
   #[cfg(target_os = "windows")]
-  let slide_overlays = match capture_workspace_slide_overlays(
+  let slide_overlays = capture_workspace_slide_overlays(
     &windows_to_update,
     state.pending_sync.workspace_transition(),
     config,
-  ) {
-    Ok(overlays) => overlays,
-    Err(err) => {
-      tracing::warn!("Failed to capture workspace slide overlay: {}", err);
-      Vec::new()
-    }
-  };
-
-  #[cfg(target_os = "windows")]
-  for slide_overlay in &slide_overlays {
-    if let WorkspaceSlideOverlay::Gdi { overlay, .. } = slide_overlay {
-      if let Err(err) = overlay.show_at_offset_x(0) {
-        tracing::warn!("Failed to show workspace slide overlay: {}", err);
-      }
-    }
-  }
+    || executor.allowed(),
+  );
 
   for window in windows_to_update.iter().rev() {
     if window.app_hidden() {
@@ -740,35 +724,60 @@ fn capture_workspace_slide_overlays(
   windows_to_update: &[&WindowContainer],
   workspace_transition: Option<&crate::pending_sync::WorkspaceTransition>,
   config: &UserConfig,
-) -> anyhow::Result<Vec<WorkspaceSlideOverlay>> {
-  let animation = &config.value.general.workspace_switch_animation;
-  if !animation.enabled {
-    return Ok(Vec::new());
+  allowed: impl Fn() -> bool,
+) -> Vec<WorkspaceSlideOverlay> {
+  if !config.value.general.workspace_switch_animation.enabled || !allowed()
+  {
+    return Vec::new();
   }
-
-  match animation.renderer {
-    WorkspaceSwitchAnimationRenderer::Dcomp => {
-      return capture_workspace_dcomp_slide_overlays(
+  match animation::capture(
+    &config.value.general.workspace_switch_animation,
+    || {
+      capture_workspace_dcomp_slide_overlays(
         workspace_transition,
         config,
-      );
-    }
-    WorkspaceSwitchAnimationRenderer::Auto => {
-      match capture_workspace_dcomp_slide_overlays(
-        workspace_transition,
-        config,
-      ) {
-        Ok(overlays) if !overlays.is_empty() => return Ok(overlays),
-        Ok(_) => {}
-        Err(err) => tracing::warn!(
-          "DComp workspace animation unavailable; falling back to GDI: {}",
-          err
-        ),
+        &allowed,
+      )
+    },
+    || {
+      if !allowed() {
+        return Ok(Vec::new());
       }
+      capture_workspace_gdi_slide_overlays(
+        windows_to_update,
+        workspace_transition,
+        config,
+      )
+    },
+  ) {
+    Ok(mut overlays) => {
+      overlays.retain(|entry| {
+        if !allowed() {
+          return false;
+        }
+        if let WorkspaceSlideOverlay::Gdi { overlay, .. } = entry {
+          if let Err(error) = overlay.show_at_offset_x(0) {
+            tracing::warn!(%error, "Failed to show workspace slide overlay");
+            return false;
+          }
+        }
+        true
+      });
+      overlays
     }
-    WorkspaceSwitchAnimationRenderer::Gdi => {}
+    Err(error) => {
+      tracing::warn!(%error, "Failed to capture workspace slide overlay");
+      Vec::new()
+    }
   }
+}
 
+#[cfg(target_os = "windows")]
+fn capture_workspace_gdi_slide_overlays(
+  windows_to_update: &[&WindowContainer],
+  workspace_transition: Option<&crate::pending_sync::WorkspaceTransition>,
+  config: &UserConfig,
+) -> anyhow::Result<Vec<WorkspaceSlideOverlay>> {
   if let Some(workspace_transition) = workspace_transition {
     return capture_workspace_transition_slide_overlay(
       workspace_transition,
@@ -890,6 +899,7 @@ fn capture_workspace_transition_slide_overlay(
 fn capture_workspace_dcomp_slide_overlays(
   workspace_transition: Option<&crate::pending_sync::WorkspaceTransition>,
   config: &UserConfig,
+  allowed: impl Fn() -> bool,
 ) -> anyhow::Result<Vec<WorkspaceSlideOverlay>> {
   if let Some(workspace_transition) = workspace_transition {
     let entering_index = workspace_config_index(
@@ -907,6 +917,9 @@ fn capture_workspace_dcomp_slide_overlays(
     let animation_rect = workspace_transition.entering.to_rect()?;
     let old_frame =
       WorkspaceAnimationDcompFrame::capture(&animation_rect)?;
+    if !allowed() {
+      return Ok(Vec::new());
+    }
     let overlay = WorkspaceAnimationDcompOverlay::hold(&old_frame)?;
 
     return Ok(vec![WorkspaceSlideOverlay::DcompPending {
@@ -921,11 +934,7 @@ fn capture_workspace_dcomp_slide_overlays(
 
 #[cfg(target_os = "windows")]
 pub struct WorkspaceAnimation {
-  overlays: Vec<WorkspaceSlideOverlay>,
-  started: Instant,
-  last_frame: Instant,
-  duration: Duration,
-  interval: Duration,
+  active: Option<animation::Animation<WorkspaceSlideOverlay>>,
 }
 
 /// Prepares resources on their owning thread and starts compositor-driven
@@ -936,104 +945,60 @@ fn start_workspace_slide_overlays(
   state: &mut WmState,
   config: &UserConfig,
 ) {
-  if overlays.is_empty() {
-    return;
-  }
-  let duration = Duration::from_millis(
-    config
-      .value
-      .general
-      .workspace_switch_animation
-      .duration_ms
-      .max(1),
-  );
-  let mut ready = Vec::new();
-  for overlay in overlays {
-    match overlay {
+  state.workspace_animation = animation::Animation::start(
+    overlays,
+    &config.value.general.workspace_switch_animation,
+    Instant::now,
+    |entry, duration| match entry {
       WorkspaceSlideOverlay::DcompPending {
         mut overlay,
         old_frame,
         direction,
       } => {
-        let result = overlay
-          .capture_frame_behind(old_frame.rect())
-          .and_then(|new_frame| {
-            overlay.prepare_slide(&old_frame, &new_frame, direction)
-          })
-          .and_then(|()| overlay.start_slide(duration));
-        match result {
-          Ok(()) => ready
-            .push(WorkspaceSlideOverlay::DcompReady { _overlay: overlay }),
-          Err(error) => {
-            tracing::warn!("Animation preparation failed: {error}")
-          }
-        }
+        overlay.start_transition(&old_frame, direction, duration)?;
+        Ok(WorkspaceSlideOverlay::DcompReady { _overlay: overlay })
       }
-      overlay => ready.push(overlay),
-    }
-  }
-  if ready.is_empty() {
-    state.workspace_animation = None;
-    return;
-  }
-  let now = Instant::now();
-  state.workspace_animation = Some(WorkspaceAnimation {
-    overlays: ready,
-    started: now,
-    last_frame: now,
-    duration,
-    interval: Duration::from_millis(
-      config
-        .value
-        .general
-        .workspace_switch_animation
-        .frame_interval_ms
-        .max(1),
-    ),
+      active => Ok(active),
+    },
+  )
+  .map(|active| WorkspaceAnimation {
+    active: Some(active),
   });
 }
 
 /// Releases completed overlays and advances the GDI fallback. DComp
 /// frames are evaluated by Windows independently of this event loop.
 #[cfg(target_os = "windows")]
-pub fn advance_workspace_animation(state: &mut WmState) {
-  if state.is_paused || state.game_desktop.suspended {
-    state.workspace_animation = None;
-    return;
-  }
+pub fn advance_workspace_animation(
+  state: &mut WmState,
+  config: &UserConfig,
+) {
   let Some(animation) = state.workspace_animation.as_mut() else {
     return;
   };
-  if animation.last_frame.elapsed() < animation.interval {
-    return;
-  }
-  animation.last_frame = Instant::now();
-  let progress = (animation.started.elapsed().as_secs_f32()
-    / animation.duration.as_secs_f32())
-  .min(1.0);
-  let mut failed = false;
-  for overlay in &animation.overlays {
-    let result = match overlay {
+  let enabled = !state.is_paused
+    && !state.game_desktop.suspended
+    && config.value.general.workspace_switch_animation.enabled;
+  animation::Animation::advance(
+    &mut animation.active,
+    Instant::now(),
+    enabled,
+    |overlay, progress| match overlay {
       WorkspaceSlideOverlay::Gdi {
         overlay,
         direction,
         slide_distance,
       } => {
         let eased = 1.0 - (1.0 - progress).powi(3);
-        overlay.set_offset_x(
+        Ok(overlay.set_offset_x(
           (-(*direction as f32) * *slide_distance as f32 * eased).round()
             as i32,
-        )
+        )?)
       }
-      WorkspaceSlideOverlay::DcompReady { .. } => continue,
-      WorkspaceSlideOverlay::DcompPending { .. } => continue,
-    };
-    if let Err(error) = result {
-      tracing::warn!("Animation frame failed: {error}");
-      failed = true;
-    }
-  }
-  if failed || progress >= 1.0 {
+      _ => Ok(()),
+    },
+  );
+  if animation.active.is_none() {
     state.workspace_animation = None;
   }
 }

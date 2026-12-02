@@ -191,7 +191,7 @@ fn capture_rect(rect: &Rect) -> crate::Result<HBITMAP> {
   }
 
   let old_object = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
-  unsafe {
+  let blit = unsafe {
     BitBlt(
       mem_dc,
       0,
@@ -203,7 +203,7 @@ fn capture_rect(rect: &Rect) -> crate::Result<HBITMAP> {
       rect.y(),
       SRCCOPY,
     )
-  }?;
+  };
 
   unsafe {
     SelectObject(mem_dc, old_object);
@@ -211,6 +211,12 @@ fn capture_rect(rect: &Rect) -> crate::Result<HBITMAP> {
     ReleaseDC(HWND(0), screen_dc);
   }
 
+  if let Err(error) = blit {
+    unsafe {
+      let _ = DeleteObject(HGDIOBJ(bitmap.0));
+    }
+    return Err(error.into());
+  }
   Ok(bitmap)
 }
 

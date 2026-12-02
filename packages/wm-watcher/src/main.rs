@@ -4,26 +4,85 @@
 // in release mode.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::HashSet;
+use std::time::Duration;
 
 use anyhow::Context;
-use wm_common::{ClientResponseData, ContainerDto, WindowsData, WmEvent};
+use wm_common::{ClientResponseData, WindowsData};
 use wm_ipc_client::IpcClient;
-use wm_platform::{NativeWindow, NativeWindowWindowsExt, OpacityValue};
+use wm_platform::WatchedProcess;
+
+mod recovery;
+use recovery::{Recovery, RecoveryState};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
   tracing_subscriber::fmt().init();
 
-  let mut client = IpcClient::connect().await?;
+  let parent = std::env::var("GLAZEWM_WATCHED_PID")
+    .ok()
+    .map(|pid| {
+      WatchedProcess::open(pid.parse::<u32>()?)
+        .map_err(anyhow::Error::from)
+    })
+    .transpose()?;
   let mut recovery_home = None;
+  let mut recovery = RecoveryState::default();
+  loop {
+    if parent.as_ref().map(WatchedProcess::exited).transpose()?
+      == Some(true)
+    {
+      break;
+    }
+    let result = async {
+      let mut client = IpcClient::connect().await?;
+      if parent.as_ref().map(WatchedProcess::exited).transpose()?
+        == Some(true)
+      {
+        anyhow::bail!("Original WM has exited");
+      }
+      if recovery_home.is_none() {
+        recovery_home = query_home(&mut client).await;
+      }
+      watch_managed_handles(&mut client, &mut recovery).await
+    }
+    .await;
+    match result {
+      Ok(()) => break,
+      Err(error) => {
+        tracing::info!(%error, "Watcher event stream disconnected");
+        if parent.is_none() {
+          break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+      }
+    }
+  }
+  // A normal shutdown clears the tags it restored. On exit or lost IPC,
+  // only windows with their original, still-outstanding tag are eligible.
+  let mut recovery = Recovery::new(recovery, recovery_home);
+  let mut remaining = recovery.attempt();
+  for _ in 0..10 {
+    if remaining == 0 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    remaining = recovery.attempt();
+  }
+  if remaining != 0 {
+    tracing::warn!(remaining, "Window recovery retry budget exhausted");
+  }
+
+  Ok(())
+}
+
+async fn query_home(client: &mut IpcClient) -> Option<u128> {
   if client.send("query game-desktop").await.is_ok() {
     if let Some(ClientResponseData::Layout(data)) = client
       .client_response("query game-desktop")
       .await
       .and_then(|response| response.data)
     {
-      recovery_home = data
+      return data
         .get("gameDesktop")
         .and_then(|value| value.get("returnDesktopId"))
         .and_then(|id| id.as_str())
@@ -32,69 +91,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
   }
-
-  let mut recovery = RecoveryState::default();
-
-  // Update window handles on window manage/unmanage events.
-  let subscribe_res =
-    watch_managed_handles(&mut client, &mut recovery).await;
-
-  match subscribe_res {
-    Ok(()) => {
-      tracing::info!("WM exited successfully. Skipping watcher cleanup.");
-    }
-    Err(err) => {
-      tracing::info!(
-        "Running watcher cleanup. WM exited unexpectedly: {}",
-        err
-      );
-
-      let managed_windows = recovery
-        .handles
-        .into_iter()
-        .map(NativeWindow::from_handle)
-        .collect::<Vec<_>>();
-      // Recovery must show windows on their own native desktop, otherwise
-      // ShowWindow can migrate the work session onto the current games
-      // desk.
-      let recovery_home = recovery_home.or_else(|| {
-        managed_windows.iter().find_map(|window| {
-          wm_platform::window_native_desktop(window).ok()
-        })
-      });
-      if let Some(home) = recovery_home {
-        if wm_platform::current_native_desktop().ok() != Some(home) {
-          if let Err(error) = wm_platform::switch_native_desktop(home) {
-            tracing::warn!("Cannot select recovery desktop: {error}");
-            return Ok(());
-          }
-        }
-      }
-
-      for window in managed_windows {
-        if wm_platform::window_native_desktop(&window).is_ok_and(|owner| {
-          wm_platform::current_native_desktop().ok() != Some(owner)
-        }) {
-          continue;
-        }
-        // Showing a window does not remove DWM cloak. Attempt both
-        // independently so one failed operation cannot suppress the other.
-        if let Err(err) = window.set_cloaked(false) {
-          tracing::warn!("Failed to uncloak window: {:?}", err);
-        }
-        if let Err(err) = window.show() {
-          tracing::warn!("Failed to show window: {:?}", err);
-        }
-
-        let _ = window.set_taskbar_visibility(true);
-        let _ = window.set_border_color(None);
-        let _ =
-          window.set_transparency(&OpacityValue::from_alpha(u8::MAX));
-      }
-    }
-  }
-
-  Ok(())
+  None
 }
 
 async fn query_initial_windows(
@@ -115,49 +112,6 @@ async fn query_initial_windows(
       _ => None,
     })
     .context("Invalid data in windows query response.")
-}
-
-#[derive(Default)]
-struct RecoveryState {
-  handles: HashSet<isize>,
-  sequence: u64,
-}
-
-impl RecoveryState {
-  fn replace(&mut self, snapshot: WindowsData) {
-    self.handles = snapshot
-      .windows
-      .into_iter()
-      .filter_map(|window| match window {
-        ContainerDto::Window(window) => Some(window.handle),
-        _ => None,
-      })
-      .collect();
-    self.sequence = snapshot.event_sequence;
-  }
-
-  /// Returns true only for a newly observed graceful shutdown.
-  fn apply(&mut self, sequence: u64, event: WmEvent) -> bool {
-    if sequence <= self.sequence {
-      return false;
-    }
-    self.sequence = sequence;
-    match event {
-      WmEvent::WindowManaged {
-        managed_window: ContainerDto::Window(window),
-      } => {
-        self.handles.insert(window.handle);
-      }
-      WmEvent::WindowUnmanaged {
-        unmanaged_handle, ..
-      } => {
-        self.handles.remove(&unmanaged_handle);
-      }
-      WmEvent::ApplicationExiting => return true,
-      _ => {}
-    }
-    false
-  }
 }
 
 async fn watch_managed_handles(
@@ -185,8 +139,7 @@ async fn watch_managed_handles(
 
   // Subscribe first, then obtain the snapshot on a separate connection.
   // The event connection retains updates arriving during the query.
-  let mut query_client = IpcClient::connect().await?;
-  recovery.replace(query_initial_windows(&mut query_client).await?);
+  let mut needs_snapshot = !refresh_snapshot(recovery).await;
 
   loop {
     let message = client
@@ -195,27 +148,53 @@ async fn watch_managed_handles(
       .context("IPC connection closed unexpectedly.")?;
     if !message.success || message.data.is_none() {
       tracing::warn!(error = ?message.error, "Watcher resynchronizing after event gap");
-      recovery.replace(query_initial_windows(&mut query_client).await?);
+      needs_snapshot = !refresh_snapshot(recovery).await;
       continue;
     }
     if let Some(event) = message.data {
       if recovery.apply(message.sequence, event) {
         return Ok(());
       }
+      if needs_snapshot {
+        needs_snapshot = !refresh_snapshot(recovery).await;
+      }
+    }
+  }
+}
+
+async fn refresh_snapshot(recovery: &mut RecoveryState) -> bool {
+  let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
+    let mut query_client = IpcClient::connect().await?;
+    query_initial_windows(&mut query_client).await
+  })
+  .await;
+  match snapshot {
+    Ok(Ok(snapshot)) => {
+      recovery.replace(snapshot);
+      true
+    }
+    failure => {
+      tracing::warn!(
+        ?failure,
+        "Watcher snapshot unavailable; keeping event stream open"
+      );
+      false
     }
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use wm_common::{DisplayState, WindowDto, WindowState};
+  use wm_common::{
+    ContainerDto, DisplayState, WindowDto, WindowState, WmEvent,
+  };
   use wm_platform::{Rect, RectDelta};
 
   use super::*;
 
   fn window(handle: isize) -> ContainerDto {
     ContainerDto::Window(WindowDto {
-      id: Default::default(),
+      id: format!("{handle:032x}").parse().unwrap(),
       parent_id: None,
       has_focus: false,
       tiling_size: Some(1.0),
@@ -247,26 +226,26 @@ mod tests {
     assert!(!state.apply(
       9,
       WmEvent::WindowUnmanaged {
-        unmanaged_id: Default::default(),
+        unmanaged_id: format!("{:032x}", 101).parse().unwrap(),
         unmanaged_handle: 101
       }
     ));
-    assert!(state.handles.contains(&101));
+    assert!(state.handles.contains_key(&101));
     state.apply(
       11,
       WmEvent::WindowUnmanaged {
-        unmanaged_id: Default::default(),
+        unmanaged_id: format!("{:032x}", 101).parse().unwrap(),
         unmanaged_handle: 101,
       },
     );
-    assert!(!state.handles.contains(&101));
+    assert!(!state.handles.contains_key(&101));
     state.apply(
       8,
       WmEvent::WindowManaged {
         managed_window: window(103),
       },
     );
-    assert!(!state.handles.contains(&103));
+    assert!(!state.handles.contains_key(&103));
     state.apply(
       12,
       WmEvent::WindowManaged {
@@ -290,8 +269,42 @@ mod tests {
         managed_window: window(103),
       },
     );
-    assert_eq!(state.handles, HashSet::from([104]));
+    assert_eq!(state.handles, [(104, 104)].into());
     assert!(!state.apply(25, WmEvent::ApplicationExiting));
     assert!(state.apply(31, WmEvent::ApplicationExiting));
+  }
+
+  #[test]
+  fn buffered_unmanage_after_resnapshot_does_not_remove_reused_handle() {
+    let mut state = RecoveryState::default();
+    state.replace(WindowsData {
+      event_sequence: 4,
+      windows: vec![window(101)],
+    });
+    let mut replacement = match window(101) {
+      ContainerDto::Window(window) => window,
+      _ => unreachable!(),
+    };
+    replacement.id = format!("{:032x}", 202).parse().unwrap();
+    state.replace(WindowsData {
+      event_sequence: 30,
+      windows: vec![ContainerDto::Window(replacement)],
+    });
+    state.apply(
+      31,
+      WmEvent::WindowUnmanaged {
+        unmanaged_id: format!("{:032x}", 101).parse().unwrap(),
+        unmanaged_handle: 101,
+      },
+    );
+    assert_eq!(state.handles, [(101, 202)].into());
+    state.apply(
+      32,
+      WmEvent::WindowUnmanaged {
+        unmanaged_id: format!("{:032x}", 202).parse().unwrap(),
+        unmanaged_handle: 101,
+      },
+    );
+    assert!(state.handles.is_empty());
   }
 }

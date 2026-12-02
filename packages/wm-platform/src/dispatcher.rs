@@ -341,6 +341,28 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
+  #[cfg(target_os = "windows")]
+  pub(crate) fn retain_event_loop_resource(
+    &self,
+    resource: impl std::any::Any,
+  ) -> crate::Result<usize> {
+    self
+      .source
+      .as_ref()
+      .ok_or(crate::Error::EventLoopStopped)?
+      .retain_resource(Box::new(resource))
+  }
+
+  #[cfg(target_os = "windows")]
+  pub(crate) fn release_event_loop_resource(
+    &self,
+    id: usize,
+  ) -> crate::Result<()> {
+    let source =
+      self.source.as_ref().ok_or(crate::Error::EventLoopStopped)?;
+    self.dispatch_sync(|| source.release_resource(id))
+  }
+
   // TODO: Allow for source to be resolved after creation when used via
   // `EventLoopInstaller` (to be added).
   pub(crate) fn new(

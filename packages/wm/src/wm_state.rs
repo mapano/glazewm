@@ -7,11 +7,11 @@ use tokio::sync::mpsc::{self};
 use tracing::warn;
 use uuid::Uuid;
 use wm_common::{BindingModeConfig, HideCorner, WindowState, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{
   Direction, Dispatcher, Display, NativeWindow, Point, Rect,
 };
-#[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 
 use crate::{
   commands::{
@@ -82,6 +82,7 @@ pub struct WmState {
 
   /// Whether the initial state has been populated.
   has_initialized: bool,
+  restored_on_shutdown: bool,
 
   /// Sender for emitting WM-related events.
   event_tx: mpsc::UnboundedSender<WmEvent>,
@@ -140,6 +141,7 @@ impl WmState {
       is_paused: false,
       is_focus_synced: false,
       has_initialized: false,
+      restored_on_shutdown: false,
       event_tx,
       exit_tx,
     }
@@ -647,12 +649,57 @@ impl WmState {
       events.push(event);
       return;
     }
+    // Eligibility follows the committed model, including initial
+    // population. A rejected transaction cannot clear a live tag.
+    #[cfg(all(target_os = "windows", not(test)))]
+    self.update_recovery_tag(&event);
     if self.has_initialized
       && (!self.is_paused || matches!(event, WmEvent::PauseChanged { .. }))
     {
       if let Err(err) = self.event_tx.send(event) {
         warn!("Failed to send event: {}", err);
       }
+    }
+  }
+
+  #[cfg(all(target_os = "windows", not(test)))]
+  fn update_recovery_tag(&self, event: &WmEvent) {
+    match event {
+      WmEvent::WindowManaged {
+        managed_window: wm_common::ContainerDto::Window(dto),
+      } => {
+        let Some(window) = self
+          .container_by_id(dto.id)
+          .and_then(|container| container.as_window_container().ok())
+        else {
+          return;
+        };
+        let native = window.native();
+        if crate::events::window_lifecycle::Lifetime::observe(&native)
+          .ended(&window)
+        {
+          return;
+        }
+        if let Err(error) =
+          wm_platform::mark_window_for_recovery(&native, dto.id.as_u128())
+        {
+          warn!(%error, id = %dto.id, "Window cannot be tagged for recovery");
+        } else if let Ok(owner) =
+          wm_platform::observed_window_desktop(&native)
+        {
+          let _ = wm_platform::remember_window_desktop(&native, owner);
+        }
+      }
+      WmEvent::WindowUnmanaged {
+        unmanaged_id,
+        unmanaged_handle,
+      } => {
+        wm_platform::clear_window_recovery(
+          &NativeWindow::from_handle(*unmanaged_handle),
+          unmanaged_id.as_u128(),
+        );
+      }
+      _ => {}
     }
   }
 
@@ -772,52 +819,76 @@ impl WmState {
   }
 }
 
-impl Drop for WmState {
-  fn drop(&mut self) {
+impl WmState {
+  #[cfg(target_os = "windows")]
+  pub(crate) fn cancel_overlays(&mut self) {
+    self.workspace_animation = None;
+    self.drop_preview = None;
+  }
+
+  pub(crate) fn restore_windows_on_shutdown(&mut self) {
     // Tests must not touch a desktop. During panic unwinding, walking a
     // partially mutated/borrowed tree could panic again and abort before
     // the worker boundary can report the failure. The external Windows
     // watcher performs best-effort recovery from its own window list.
-    if cfg!(test) || std::thread::panicking() {
+    if self.restored_on_shutdown || cfg!(test) || std::thread::panicking()
+    {
       return;
     }
-    let managed_windows = self.windows();
-
-    for window in &managed_windows {
+    self.restored_on_shutdown = true;
+    #[cfg(target_os = "windows")]
+    self.cancel_overlays();
+    for window in self.windows() {
       #[cfg(target_os = "windows")]
-      if self.game_desktop.home.is_some_and(|home| {
-        wm_platform::current_native_desktop().ok() != Some(home)
-          || wm_platform::window_native_desktop(&window.native())
-            .is_ok_and(|owner| owner != home)
-      }) {
-        // Never show or reposition windows belonging to another native
-        // desktop.
-        continue;
+      {
+        let native = window.native();
+        let id = window.id().as_u128();
+        let owner = wm_platform::window_native_desktop(&native).ok();
+        let allowed = || {
+          native.is_valid()
+            && wm_platform::window_recovery_id(&native) == Some(id)
+            && owner.is_some_and(|home| {
+              self.game_desktop.home.is_none_or(|work| work == home)
+                && wm_platform::current_native_desktop().ok() == Some(home)
+                && wm_platform::window_native_desktop(&native).ok()
+                  == Some(home)
+            })
+        };
+        if !allowed() {
+          continue;
+        }
+        let mut restored = true;
+        if let Ok(rect) = window.to_rect() {
+          if let Err(error) = native.set_frame(&rect) {
+            warn!(%error, "Failed to redraw window on shutdown");
+          }
+        }
+        for effect in wm_platform::WindowRecoveryEffect::ALL {
+          if !allowed() {
+            restored = false;
+            break;
+          }
+          if let Err(error) = effect.apply(&native) {
+            warn!(?effect, %error, "Window cleanup will be retried by watcher");
+            restored = false;
+          }
+        }
+        if restored && allowed() {
+          wm_platform::clear_window_recovery(&native, id);
+        }
       }
-      // Redraw windows to their intended positions. On macOS, this will
-      // unhide windows that are on other workspaces.
+      #[cfg(not(target_os = "windows"))]
       if let Ok(rect) = window.to_rect() {
         if let Err(err) = window.native().set_frame(&rect) {
           warn!("Failed to redraw window on cleanup: {:?}", err);
         }
       }
-
-      // Reset any effects on Windows.
-      #[cfg(target_os = "windows")]
-      {
-        if let Err(err) = window.native().set_cloaked(false) {
-          warn!("Failed to uncloak window on cleanup: {:?}", err);
-        }
-        if let Err(err) = window.native().show() {
-          warn!("Failed to show window: {:?}", err);
-        }
-
-        let _ = window.native().set_taskbar_visibility(true);
-        let _ = window.native().set_border_color(None);
-        let _ = window
-          .native()
-          .set_transparency(&OpacityValue::from_alpha(u8::MAX));
-      }
     }
+  }
+}
+
+impl Drop for WmState {
+  fn drop(&mut self) {
+    self.restore_windows_on_shutdown();
   }
 }

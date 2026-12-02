@@ -85,8 +85,20 @@ impl KeyEvent {
 /// A system-wide low-level keyboard hook.
 #[derive(Debug)]
 pub struct KeyboardHook {
-  handle: HHOOK,
+  registration: Option<usize>,
   dispatcher: Dispatcher,
+}
+
+struct KeyboardRegistration(HHOOK);
+
+impl Drop for KeyboardRegistration {
+  fn drop(&mut self) {
+    HOOK.with(Cell::take);
+    SWITCHER.with(|state| state.set(false));
+    if let Err(error) = unsafe { UnhookWindowsHookEx(self.0) } {
+      tracing::warn!(%error, "Failed to unregister Windows keyboard hook");
+    }
+  }
 }
 
 impl KeyboardHook {
@@ -94,11 +106,6 @@ impl KeyboardHook {
   ///
   /// The callback is called for every keyboard event and returns `true` if
   /// the event should be intercepted.
-  ///
-  /// # Panics
-  ///
-  /// Panics when attempting to register multiple hooks on the dispatcher's
-  /// thread.
   pub fn new<F>(
     callback: F,
     dispatcher: &Dispatcher,
@@ -106,44 +113,42 @@ impl KeyboardHook {
   where
     F: Fn(KeyEvent) -> bool + Send + Sync + 'static,
   {
-    let handle = dispatcher.dispatch_sync(move || {
-      HOOK.with(|state| {
-        assert!(
-          state.take().is_none(),
-          "Only one keyboard hook can be registered on the dispatcher's thread."
-        );
-
-        state.set(Some(Box::new(callback)));
+    let owner = dispatcher.clone();
+    let registration = dispatcher.dispatch_sync(move || {
+      let exists = HOOK.with(|state| {
+        let callback = state.take();
+        let exists = callback.is_some();
+        state.set(callback);
+        exists
       });
-
-      unsafe {
+      if exists {
+        return Err(crate::Error::Platform(
+          "A keyboard hook is already registered.".into(),
+        ));
+      }
+      let handle = unsafe {
         SetWindowsHookExW(
           WH_KEYBOARD_LL,
           Some(Self::hook_proc),
           HINSTANCE::default(),
           0,
         )
-      }
+      }?;
+      HOOK.with(|state| state.set(Some(Box::new(callback))));
+      owner.retain_event_loop_resource(KeyboardRegistration(handle))
     })??;
 
     Ok(Self {
-      handle,
+      registration: Some(registration),
       dispatcher: dispatcher.clone(),
     })
   }
 
   /// Terminates the keyboard hook by unregistering it.
   pub fn terminate(&mut self) -> crate::Result<()> {
-    unsafe { UnhookWindowsHookEx(self.handle) }?;
-
-    // Dispatch cleanup to the event loop thread since the callback
-    // is stored in a thread-local on that thread.
-    let _ = self.dispatcher.dispatch_async(|| {
-      HOOK.with(|state| {
-        state.take();
-      });
-    });
-
+    if let Some(registration) = self.registration.take() {
+      self.dispatcher.release_event_loop_resource(registration)?;
+    }
     Ok(())
   }
 

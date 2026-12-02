@@ -167,10 +167,28 @@ impl WorkspaceAnimationDcompOverlay {
         unsafe {
           let _ = DestroyWindow(hwnd);
         }
+        invalidate_shared_devices();
       }
 
       result
     })
+  }
+
+  pub fn start_transition(
+    &mut self,
+    old: &WorkspaceAnimationDcompFrame,
+    direction: i32,
+    duration: Duration,
+  ) -> crate::Result<()> {
+    let result = (|| {
+      let frame = self.capture_frame_behind(old.rect())?;
+      self.prepare_slide(old, &frame, direction)?;
+      self.start_slide(duration)
+    })();
+    if result.is_err() {
+      invalidate_shared_devices();
+    }
+    result
   }
 
   pub fn capture_frame_behind(
@@ -268,6 +286,12 @@ impl WorkspaceAnimationDcompOverlay {
     }
     Ok(())
   }
+}
+
+fn invalidate_shared_devices() {
+  let devices =
+    SHARED_DCOMP_DEVICES.with(|devices| devices.borrow_mut().take());
+  drop(devices);
 }
 
 /// Expands start + delta * (1 - (1 - t / duration)^3) in seconds.

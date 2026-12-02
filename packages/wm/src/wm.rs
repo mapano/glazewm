@@ -1404,6 +1404,8 @@ impl WindowManager {
     ipc_server: &mut IpcServer,
   ) {
     #[cfg(target_os = "windows")]
+    self.state.cancel_overlays();
+    #[cfg(target_os = "windows")]
     if let Err(error) =
       crate::game_desktop::cleanup(&mut self.state, config)
     {
@@ -1412,8 +1414,6 @@ impl WindowManager {
     if let Err(error) = Self::save_layout(&mut self.state, config) {
       tracing::warn!("Failed to save layout on shutdown: {error:#}");
     }
-    self.state.emit_event(WmEvent::ApplicationExiting);
-
     // Ensure that the WM is unpaused, otherwise, shutdown commands won't
     // get executed.
     self.state.is_paused = false;
@@ -1426,6 +1426,9 @@ impl WindowManager {
     ) {
       tracing::warn!("Failed to run shutdown commands: {:?}", err);
     }
+
+    self.state.restore_windows_on_shutdown();
+    self.state.emit_event(WmEvent::ApplicationExiting);
 
     // Emit remaining WM events before exiting.
     while let Ok(wm_event) = self.event_rx.try_recv() {
