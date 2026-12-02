@@ -29,9 +29,9 @@ Przebudowę warto prowadzić małymi zmianami, od testów regresji i granicy mi�
 
 | Etap | Zadanie | Zakres i warunek ukończenia |
 | --- | --- | --- |
-| 0 · Baza | **T01 · Wykonywanie testów w CI** | **Zakończone.** Windows uruchamia cały workspace. macOS uruchamia pakiety bez zależności od fixture rdzenia. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. [Oba runnery zaliczone](https://github.com/mapano/glazewm/actions/runs/46401490714). |
+| 0 · Baza | **T01 · Lokalne uruchamianie testów** | **Zakończone.** Windows uruchamia cały workspace. Zakres macOS jest podany w poleceniu poniżej. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. [Oba runnery zaliczone](https://github.com/mapano/glazewm/actions/runs/46401490714). |
 | 0 · Baza | **T02 · Fixture rzeczywistej sesji** | Skrypty przyjmują ścieżkę do zbudowanego CLI i korzystają z tymczasowego profilu WM oraz własnych okien. Scenariusz zamyka fixture i zachowuje raport także po niepowodzeniu. Oddzielnie uruchamia się opóźnione przyjęcie okna, Praca/Gry i odzyskanie po awarii. |
-| 0 · Baza | **T03 · Sprawdzalny rdzeń na macOS** | **Zakończone.** Makiety macOS nie tworzą obiektów AppKit ani AX. Testy modelu i IPC działają także na macOS, a osobne przypadki sprawdzają ukrywanie przez DWM na Windows i przesuwanie okna poza widoczny obszar na macOS. CI obejmuje `wm` na macOS Intel. Kompilacja zakresu CI przeszła też dla Apple Silicon. [Zaliczony przebieg](https://github.com/mapano/glazewm/actions/runs/46408816262). |
+| 0 · Baza | **T03 · Sprawdzalny rdzeń na macOS** | **Zakończone.** Makiety macOS nie tworzą obiektów AppKit ani AX. Testy modelu i IPC działają także na macOS, a osobne przypadki sprawdzają ukrywanie przez DWM na Windows i przesuwanie okna poza widoczny obszar na macOS. Testy pakietu `wm` przeszły na macOS Intel. Kompilacja przeszła też dla Apple Silicon. [Zaliczony przebieg](https://github.com/mapano/glazewm/actions/runs/46408816262). |
 | 1 · Model | **T04 · Jedno API modyfikacji drzewa** | **Zakończone.** Wspólne API sprawdza rodzica i aktualizuje połączenia, kolejność fokusu oraz proporcje. Regresje obejmują podmianę jedynego dziecka splitu, grupę 130 okien, blokadę układu, zagnieżdżone BSP i odrzucenie błędnego ruchu bez zmiany drzewa. Lokalnie na Windows przeszło 176 testów, dwa benchmarki release i test konfiguracji przypisań gier. [Testy CI zaliczone na Windows i macOS Intel](https://github.com/mapano/glazewm/actions/runs/46412006063). |
 | 1 · Model | **T05 · Granica zatwierdzania i efektów** | **Zakończone.** Odrzucenie transakcji modelu zwraca `success: false`. Zatwierdzona operacja zwraca `success: true`, a przy zaległej synchronizacji także `data.syncPending: true`. `query layout-status` pokazuje bieżący stan. GlazeWM automatycznie ponawia efekty natywne. Regresje sprawdzają układ, konfigurację, zdarzenia i historię po odrzuceniu, zatwierdzeniu oraz ponowieniu. Lokalnie na Windows przeszło 181 testów i oba benchmarki release. [Testy CI zaliczone na Windows i macOS Intel](https://github.com/mapano/glazewm/actions/runs/46882400420). |
 | 1 · Model | **T06 · Zapis układu i przywracanie** | Wydzielić schemat, dopasowanie tożsamości, plan przywrócenia i zapis pliku. Testy obejmują stare wersje, konflikt tożsamości, opóźnione okno, nieznany monitor i awarię zapisu przed podmianą. Stary zapis daje ten sam układ w testach przed i po refaktoryzacji. |
@@ -53,7 +53,7 @@ T02 i T03 można prowadzić równolegle. T04–T06 można wdrażać kolejno po T
 | Fokus, widoczność, pauza | Opóźnione potwierdzenie nie przywraca starego fokusu ani układu. Jedna nieudana operacja nie anuluje pozostałych. Po wznowieniu model i widok systemu osiągają zgodny stan. |
 | Praca i Gry | Gra trafia na docelowy pulpit. Przydzielone okno robocze wraca we właściwe miejsce. Reload, focus event i sprzątanie po awarii nie ściągają okien pracy na pulpit gier. |
 | Konfiguracja, CLI i IPC | Poprawne starsze pliki i wiadomości działają. Błąd reloadu pozostawia ostatni poprawny stan. Po luce watcher pobiera snapshot i przyjmuje późniejsze zdarzenia. |
-| Wydanie | Wynik obejmuje lokalne testy modelu, CI dla obu systemów, osobny raport z sesji Windows oraz pomiary release z opisem sprzętu i konfiguracji. |
+| Wydanie | Wynik obejmuje lokalne testy modelu na Windows i macOS, osobny raport z sesji Windows oraz pomiary release z opisem sprzętu i konfiguracji. |
 
 ## Wynik weryfikacji
 
@@ -70,11 +70,13 @@ T02 i T03 można prowadzić równolegle. T04–T06 można wdrażać kolejno po T
 
 Na `nightly-2026-11-30` dwa przykłady dokumentacyjne `SubEnum` kończyły się błędem składni, bo zawierały atrybut bez deklaracji typu. Po uzupełnieniu przykładów cały workspace Windows zaliczył ponownie 171 testów. Na `x86_64-apple-darwin` sprawdzenie kompilacji wszystkich celów z zakresu workflow przeszło po dodaniu warunków platformowych do przykładów Win32.
 
-Pierwszy przebieg utracił runnera macOS ARM64 z powodu braku dostępnych maszyn. Workflow testów używa teraz `macos-15-intel`. [Pierwszy przebieg GitHub Actions](https://github.com/mapano/glazewm/actions/runs/46391520480)
+Pierwszy przebieg utracił runnera macOS ARM64 z powodu braku dostępnych maszyn. Kolejny przebieg użył runnera `macos-15-intel`. [Pierwszy przebieg GitHub Actions](https://github.com/mapano/glazewm/actions/runs/46391520480)
 
 Pierwsza próba na runnerze Intel zakończyła się kodem 101. Szczegółowy błąd był widoczny wyłącznie po zalogowaniu. Do workflow dodano podsumowanie błędu Cargo dla kolejnych niepowodzeń. Ponowne uruchomienie zaliczyło Windows i macOS Intel. [Udany przebieg GitHub Actions](https://github.com/mapano/glazewm/actions/runs/46401490714)
 
-## Uruchamianie
+## Uruchamianie lokalne
+
+W trakcie developmentu uruchamiamy testy lokalnie. Odnośniki do GitHub Actions dokumentują wcześniejsze przebiegi.
 
 Na Windows:
 
@@ -87,7 +89,7 @@ cargo test -p wm-platform --locked nearest_display_on_live_desktop -- --ignored
 
 Ostatnia komenda wymaga sesji z widocznym oknem aplikacji. Skrypty [verify-game-desktop.ps1](../resources/scripts/verify-game-desktop.ps1) i [verify-delayed-admission.ps1](../resources/scripts/verify-delayed-admission.ps1) sterują prawdziwym pulpitem i używają aktywnej konfiguracji. Ich miejsce jest w osobnej sesji testowej po przygotowaniu T02.
 
-Na macOS obecny zakres automatyzacji:
+Na macOS uruchom testy pakietów obsługujących ten system.
 
 ```sh
 cargo test --locked --no-fail-fast -p wm -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
