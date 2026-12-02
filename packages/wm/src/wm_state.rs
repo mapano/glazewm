@@ -17,7 +17,7 @@ use crate::{
   commands::{
     container::set_focused_descendant,
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
-    window::{manage_window, unmanage_window},
+    window::manage_window,
   },
   models::{
     Container, Monitor, NativeMonitorProperties, RootContainer,
@@ -755,14 +755,14 @@ impl WmState {
   ///
   /// See: <https://github.com/glzr-io/glazewm/issues/1219>
   pub fn cleanup_invalid_windows(&mut self) -> anyhow::Result<()> {
-    let invalid_windows = self
-      .windows()
-      .into_iter()
-      .filter(|window| !window.native().is_valid());
+    let invalid_windows = self.windows().into_iter().filter(|window| {
+      crate::events::window_lifecycle::Lifetime::observe(&window.native())
+        .ended(window)
+    });
 
     for window in invalid_windows {
       tracing::info!("Removing invalid window: {}", window);
-      unmanage_window(window, self)?;
+      crate::events::window_lifecycle::remove_closed(window, self)?;
     }
 
     // Prune ignored windows that are no longer valid.

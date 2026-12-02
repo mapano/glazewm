@@ -79,13 +79,23 @@ pub fn window_native_desktop(
   window: &NativeWindow,
 ) -> crate::Result<u128> {
   initialize_com()?;
-  let public_owner =
-    winvd::get_desktop_by_window(HWND(window.id().0 as *mut _))
-      .and_then(|desktop| desktop.get_id())
-      .map(|id| id.to_u128())
-      .map_err(desktop_error);
-  public_owner
+  shell_window_desktop(window)
     .or_else(|error| remembered_window_desktop(window).ok_or(error))
+}
+
+/// Reads current shell ownership without consulting the recovery marker.
+pub fn observed_window_desktop(
+  window: &NativeWindow,
+) -> crate::Result<u128> {
+  initialize_com()?;
+  shell_window_desktop(window)
+}
+
+fn shell_window_desktop(window: &NativeWindow) -> crate::Result<u128> {
+  winvd::get_desktop_by_window(HWND(window.id().0 as *mut _))
+    .and_then(|desktop| desktop.get_id())
+    .map(|id| id.to_u128())
+    .map_err(desktop_error)
 }
 
 /// Stores only ownership on the live HWND, never a layout or disk history.
@@ -181,11 +191,7 @@ pub fn move_to_native_desktop(
   )
   .map_err(desktop_error)?;
   // A cached marker is not evidence that a move succeeded.
-  let confirmed =
-    winvd::get_desktop_by_window(HWND(window.id().0 as *mut _))
-      .and_then(|desktop| desktop.get_id())
-      .map_err(desktop_error)?
-      .to_u128();
+  let confirmed = shell_window_desktop(window)?;
   if confirmed != id {
     return Err(crate::Error::Platform(
       "Shell did not confirm the window's destination desktop.".into(),

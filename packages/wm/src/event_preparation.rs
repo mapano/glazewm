@@ -6,6 +6,13 @@ use wm_platform::{
 };
 
 use crate::{
+  events::{
+    read_displays,
+    window_lifecycle::{
+      classify_visibility, Action, Lifetime, VisibilityEvent,
+    },
+    DisplaySnapshot,
+  },
   models::WindowContainer,
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -19,6 +26,9 @@ pub struct Reads {
   pub foreground: Option<Result<NativeWindow, String>>,
   pub visible: Option<Result<bool, String>>,
   pub title: Option<Result<String, String>>,
+  pub minimized: Option<Result<bool, String>>,
+  pub lifetime: Option<Lifetime>,
+  pub displays: Option<DisplaySnapshot>,
 }
 
 /// The observer is injected by tests; the production observer only reads
@@ -29,6 +39,9 @@ pub trait Observer {
   fn visible(&mut self, window: &NativeWindow) -> Result<bool, String>;
   fn foreground(&mut self) -> Result<NativeWindow, String>;
   fn title(&mut self, window: &NativeWindow) -> Result<String, String>;
+  fn minimized(&mut self, window: &NativeWindow) -> Result<bool, String>;
+  fn lifetime(&mut self, window: &NativeWindow) -> Lifetime;
+  fn displays(&mut self) -> anyhow::Result<DisplaySnapshot>;
 }
 
 pub struct NativeObserver(pub wm_platform::Dispatcher);
@@ -47,6 +60,15 @@ impl Observer for NativeObserver {
   }
   fn title(&mut self, window: &NativeWindow) -> Result<String, String> {
     window.title().map_err(|e| e.to_string())
+  }
+  fn minimized(&mut self, window: &NativeWindow) -> Result<bool, String> {
+    window.is_minimized().map_err(|e| e.to_string())
+  }
+  fn lifetime(&mut self, window: &NativeWindow) -> Lifetime {
+    Lifetime::observe(window)
+  }
+  fn displays(&mut self) -> anyhow::Result<DisplaySnapshot> {
+    read_displays(&self.0)
   }
 }
 
@@ -77,6 +99,16 @@ pub fn prepare(
 ) -> (Decision, Reads) {
   let mut reads = Reads::default();
   match event {
+    PlatformEvent::DisplaySettingsChanged => {
+      reads.displays = Some(match observer.displays() {
+        Ok(displays) if !displays.is_empty() => displays,
+        Ok(_) => return (Decision::NoChange, reads),
+        Err(error) => {
+          tracing::warn!(%error, "Display settings unavailable");
+          return (Decision::NoChange, reads);
+        }
+      });
+    }
     PlatformEvent::Window(WindowEvent::TitleChanged {
       window, ..
     }) => {
@@ -138,10 +170,30 @@ pub fn prepare(
       }
     }
     PlatformEvent::Window(
-      WindowEvent::Shown { window: native, .. }
-      | WindowEvent::Hidden { window: native, .. },
+      WindowEvent::Shown {
+        window: native,
+        is_cloak_event,
+        ..
+      }
+      | WindowEvent::Hidden {
+        window: native,
+        is_cloak_event,
+        ..
+      },
     ) => {
       if let Some(window) = state.window_from_native(native) {
+        let shown = matches!(
+          event,
+          PlatformEvent::Window(WindowEvent::Shown { .. })
+        );
+        if shown {
+          let lifetime = observer.lifetime(native);
+          let ended = lifetime.ended(&window);
+          reads.lifetime = Some(lifetime);
+          if ended {
+            return (Decision::Transaction, reads);
+          }
+        }
         let operation = crate::sync_tasks::Operation::Visibility;
         if !window.app_hidden()
           && config.hide_method_for(&window) != HideMethod::PlaceInCorner
@@ -211,6 +263,42 @@ pub fn prepare(
             }
           }
         }
+        reads.visible = Some(observer.visible(native));
+        if !shown
+          && reads
+            .visible
+            .as_ref()
+            .is_some_and(|visible| *visible == Ok(false))
+          && classify_visibility(
+            &window,
+            &config.hide_method_for(&window),
+            VisibilityEvent::Hidden,
+            *is_cloak_event,
+            false,
+          ) == Action::Suspend
+        {
+          reads.minimized = Some(observer.minimized(native));
+        }
+      }
+    }
+    PlatformEvent::Window(WindowEvent::Destroyed {
+      window_id, ..
+    }) => {
+      if let Some(window) = state
+        .windows()
+        .into_iter()
+        .find(|window| window.native().id() == *window_id)
+      {
+        let lifetime = observer.lifetime(&window.native());
+        #[cfg(target_os = "windows")]
+        let ended = lifetime.ended(&window);
+        reads.lifetime = Some(lifetime);
+        #[cfg(target_os = "windows")]
+        if !ended {
+          return (Decision::NoChange, reads);
+        }
+      } else {
+        return (Decision::NoChange, reads);
       }
     }
     _ => {}

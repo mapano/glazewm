@@ -1,5 +1,5 @@
 use anyhow::Context;
-use wm_common::try_warn;
+use wm_platform::{Dispatcher, Display};
 
 use crate::{
   commands::monitor::{
@@ -12,27 +12,27 @@ use crate::{
   wm_state::WmState,
 };
 
+pub type DisplaySnapshot = Vec<(Display, NativeMonitorProperties)>;
+
+pub fn read_displays(
+  dispatcher: &Dispatcher,
+) -> anyhow::Result<DisplaySnapshot> {
+  dispatcher
+    .sorted_displays()?
+    .into_iter()
+    .map(|display| {
+      let properties = NativeMonitorProperties::try_from(&display)?;
+      Ok((display, properties))
+    })
+    .collect()
+}
+
 pub fn handle_display_settings_changed(
   state: &mut WmState,
   config: &UserConfig,
+  displays: DisplaySnapshot,
 ) -> anyhow::Result<()> {
   tracing::info!("Display settings changed.");
-
-  // Ignore the event if retrieval of the displays or their properties
-  // fails (can happen transiently during sleep/wake).
-  let displays = try_warn!(state
-    .dispatcher
-    .sorted_displays()
-    .map_err(anyhow::Error::from)
-    .and_then(|displays| {
-      displays
-        .into_iter()
-        .map(|display| {
-          let properties = NativeMonitorProperties::try_from(&display)?;
-          Ok((display, properties))
-        })
-        .try_collect::<Vec<_>>()
-    }));
 
   let mut pending_monitors = state.monitors();
   let mut unmatched_displays = displays;
@@ -75,7 +75,7 @@ pub fn handle_display_settings_changed(
 
   let mut new_monitors: Vec<Monitor> = Vec::new();
 
-  // Pair unmatched displays with unmatched monitors, or add new ones.
+  // Add displays that did not match a known monitor.
   for (display, properties) in unmatched_displays {
     let monitor = add_monitor(display, properties, state)?;
     new_monitors.push(monitor);

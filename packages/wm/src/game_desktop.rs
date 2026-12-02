@@ -5,7 +5,9 @@ use std::{
 };
 
 use wm_common::GameDesktopConfig;
-use wm_platform::{NativeWindow, NativeWindowWindowsExt, WindowId};
+use wm_platform::{
+  NativeDesktop, NativeWindow, NativeWindowWindowsExt, WindowId,
+};
 
 use crate::{
   traits::WindowGetters, user_config::UserConfig, wm_state::WmState,
@@ -22,6 +24,8 @@ pub struct GameDesktopState {
   needs_reconcile: bool,
   empty_since: Option<Instant>,
   name: String,
+  preferred_home: Option<u128>,
+  next_topology_check: Option<Instant>,
   last_game: Option<WindowId>,
   activation: Option<GameActivation>,
   shell_suspended: Option<bool>,
@@ -37,6 +41,7 @@ struct GameActivation {
 pub struct RoutedGame {
   pub window: NativeWindow,
   pub identity: Option<String>,
+  manual_process: Option<String>,
 }
 
 impl GameDesktopState {
@@ -58,28 +63,89 @@ impl GameDesktopState {
     #[allow(unreachable_code)]
     {
       let current = wm_platform::current_native_desktop()?;
-      if self.name != config.name {
-        let desktops = wm_platform::native_desktops()?;
-        self.games = desktops
-          .iter()
-          .find(|d| d.name == config.name)
-          .map(|d| d.id);
-        self.name = config.name.clone();
-        if self.home.is_none() && self.games == Some(current) {
-          self.home = desktops
-            .iter()
-            .find(|d| Some(d.id) != self.games)
-            .map(|d| d.id);
-        }
+      let preferred_home = work_preference(config)?;
+      if self.name != config.name
+        || self.preferred_home != preferred_home
+        || (self.home.is_none() && self.next_topology_check.is_none())
+      {
+        self.observe_topology(
+          config,
+          preferred_home,
+          current,
+          &wm_platform::native_desktops()?,
+        )?;
+      } else {
+        self.observe_desktop(current);
       }
-      if let Some(home) = &config.work_desktop {
-        self.home = Some(uuid::Uuid::parse_str(home)?.as_u128());
-      } else if self.home.is_none() && self.games != Some(current) {
-        self.home = Some(current);
-      }
-      self.observe_desktop(current);
       Ok(was_suspended != self.suspended)
     }
+  }
+
+  fn observe_topology(
+    &mut self,
+    config: &GameDesktopConfig,
+    preferred_home: Option<u128>,
+    current: u128,
+    desktops: &[NativeDesktop],
+  ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+      desktops.iter().any(|d| d.id == current),
+      "Windows desktop enumeration does not contain the active desktop."
+    );
+    let old_games =
+      self.games.filter(|id| desktops.iter().any(|d| d.id == *id));
+    self.games = if self.name == config.name {
+      old_games
+    } else {
+      None
+    }
+    .or_else(|| {
+      desktops
+        .iter()
+        .find(|d| d.name == config.name)
+        .map(|d| d.id)
+    });
+    let work_exists =
+      |id| Some(id) != self.games && desktops.iter().any(|d| d.id == id);
+    let previous_home = self.home;
+    self.home = preferred_home
+      .filter(|&id| work_exists(id))
+      .or_else(|| self.home.filter(|&id| work_exists(id)))
+      .or_else(|| work_exists(current).then_some(current))
+      .or_else(|| {
+        desktops
+          .iter()
+          .find(|d| Some(d.id) != self.games)
+          .map(|d| d.id)
+      });
+    self.preferred_home = preferred_home;
+    self.name.clone_from(&config.name);
+    self.next_topology_check =
+      Some(Instant::now() + Duration::from_secs(1));
+    self.observe_desktop(current);
+    if previous_home.is_some()
+      && self.home != previous_home
+      && !self.suspended
+    {
+      self.needs_reconcile = true;
+    }
+    Ok(())
+  }
+
+  fn refresh_topology(
+    &mut self,
+    config: &GameDesktopConfig,
+  ) -> anyhow::Result<()> {
+    self.next_topology_check =
+      Some(Instant::now() + Duration::from_secs(1));
+    let current = wm_platform::current_native_desktop()?;
+    let desktops = wm_platform::native_desktops()?;
+    self.observe_topology(
+      config,
+      work_preference(config)?,
+      current,
+      &desktops,
+    )
   }
 
   /// Tracks selection without changing the anchored work desktop.
@@ -90,6 +156,8 @@ impl GameDesktopState {
     self.suspended = self.home != Some(current);
     if !was_on_games && self.on_games {
       self.request_activation();
+    } else if !self.on_games {
+      self.activation = None;
     }
     if was_suspended && !self.suspended {
       self.needs_reconcile = true;
@@ -107,13 +175,9 @@ impl GameDesktopState {
       !config.name.trim().is_empty(),
       "Game desktop name must not be empty."
     );
-    self.refresh(config)?;
-    let desktops = wm_platform::native_desktops()?;
-    let id = match desktops
-      .iter()
-      .find(|d| Some(d.id) == self.games || d.name == config.name)
-    {
-      Some(desktop) => desktop.id,
+    self.refresh_topology(config)?;
+    let id = match self.games {
+      Some(id) => id,
       None => wm_platform::create_native_desktop(&config.name)?,
     };
     self.games = Some(id);
@@ -142,6 +206,30 @@ impl GameDesktopState {
       attempts: 0,
     });
   }
+
+  fn forget_game(&mut self, id: WindowId) {
+    self.windows.remove(&id);
+    if self.last_game == Some(id) {
+      self.last_game = None;
+    }
+    if self
+      .activation
+      .as_ref()
+      .is_some_and(|activation| activation.window.id() == id)
+    {
+      self.activation = None;
+    }
+  }
+}
+
+fn work_preference(
+  config: &GameDesktopConfig,
+) -> anyhow::Result<Option<u128>> {
+  config
+    .work_desktop
+    .as_ref()
+    .map(|id| Ok(uuid::Uuid::parse_str(id)?.as_u128()))
+    .transpose()
 }
 
 /// Uses the bar's own CLI so its automatic fullscreen watcher cannot
@@ -174,6 +262,17 @@ fn activate_game(state: &mut WmState) -> anyhow::Result<()> {
     return Ok(());
   };
   if !state.game_desktop.on_games || !activation.window.is_valid() {
+    return Ok(());
+  }
+  if !state
+    .game_desktop
+    .windows
+    .get(&activation.window.id())
+    .is_some_and(|game| {
+      game.identity.is_some()
+        && game.identity == activation.window.process_identity()
+    })
+  {
     return Ok(());
   }
   let now = Instant::now();
@@ -350,7 +449,7 @@ pub fn route_window(
       if game.identity == window.process_identity() {
         return Ok(true);
       }
-      state.game_desktop.windows.remove(&window.id());
+      state.game_desktop.forget_game(window.id());
       state.ignored_windows.retain(|w| w != window);
     }
     // Check geometry first: this avoids process queries on ordinary move
@@ -369,9 +468,9 @@ pub fn route_window(
     let class = window.class_name()?;
     let path =
       wm_platform::window_executable_path(window).unwrap_or_default();
-    if !matches_game_application(&process, settings)
-      && !is_game(&process, &class, &path, &settings.game_directories)
-    {
+    let automatic =
+      is_game(&process, &class, &path, &settings.game_directories);
+    if !automatic && !matches_game_application(&process, settings) {
       return Ok(false);
     }
     let destination = state.game_desktop.destination(settings)?;
@@ -387,6 +486,7 @@ pub fn route_window(
       RoutedGame {
         window: window.clone(),
         identity: window.process_identity(),
+        manual_process: (!automatic).then(|| process.clone()),
       },
     );
     if foreground || state.game_desktop.last_game.is_none() {
@@ -507,6 +607,77 @@ fn complete_work_return(
   Ok(())
 }
 
+fn restore_unassigned_games(
+  desktop: &mut GameDesktopState,
+  settings: &GameDesktopConfig,
+  ignored: &mut crate::ignored_windows::IgnoredWindows,
+) {
+  let candidates: Vec<_> = desktop
+    .windows
+    .iter()
+    .filter_map(|(&id, game)| {
+      let process = game.manual_process.as_ref()?;
+      (!matches_game_application(process, settings)).then_some(id)
+    })
+    .collect();
+  for id in candidates {
+    let result = restore_unassigned_game(
+      desktop,
+      id,
+      settings,
+      |game, home, games| {
+        if game.identity.is_none()
+          || game.window.process_identity() != game.identity
+        {
+          return Ok(false);
+        }
+        let owner = wm_platform::observed_window_desktop(&game.window)?;
+        if owner != games {
+          return Ok(owner == home);
+        }
+        let process = game.window.process_name()?;
+        let class = game.window.class_name()?;
+        let path = wm_platform::window_executable_path(&game.window)?;
+        if is_game(&process, &class, &path, &settings.game_directories) {
+          return Ok(false);
+        }
+        wm_platform::move_to_native_desktop(&game.window, home)?;
+        Ok(true)
+      },
+    );
+    match result {
+      Ok(true) => ignored.remove_id(id),
+      Ok(false) => {}
+      Err(error) => desktop.report(&error),
+    }
+  }
+}
+
+fn restore_unassigned_game(
+  desktop: &mut GameDesktopState,
+  id: WindowId,
+  settings: &GameDesktopConfig,
+  restore: impl FnOnce(&RoutedGame, u128, u128) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+  let (Some(home), Some(games), Some(game)) =
+    (desktop.home, desktop.games, desktop.windows.get(&id))
+  else {
+    return Ok(false);
+  };
+  if home == games
+    || game
+      .manual_process
+      .as_ref()
+      .is_none_or(|process| matches_game_application(process, settings))
+    || !restore(game, home, games)?
+  {
+    return Ok(false);
+  }
+  desktop.forget_game(id);
+  desktop.needs_reconcile = true;
+  Ok(true)
+}
+
 /// Suppresses shell-hidden notifications for work windows while gaming.
 pub fn suppress_event(
   event: &wm_platform::PlatformEvent,
@@ -527,7 +698,11 @@ pub fn suppress_event(
   if let Err(error) = sync_desktop_commands(state, config) {
     state.game_desktop.report(&error);
   }
-  if matches!(event, wm_platform::PlatformEvent::Keybinding(_)) {
+  if matches!(
+    event,
+    wm_platform::PlatformEvent::Keybinding(_)
+      | wm_platform::PlatformEvent::DisplaySettingsChanged
+  ) {
     return false;
   }
   if let wm_platform::PlatformEvent::Window(event) = event {
@@ -563,6 +738,9 @@ pub fn suppress_event(
       if state.game_desktop.windows.contains_key(&window.id()) {
         return true;
       }
+      if state.game_desktop.suspended {
+        return true;
+      }
       if state.game_desktop.home.is_some_and(|home| {
         wm_platform::window_native_desktop(window)
           .is_ok_and(|owner| owner != home)
@@ -595,6 +773,23 @@ pub fn poll(
   state
     .game_desktop
     .refresh(&config.value.general.game_desktop)?;
+  let had_games = !state.game_desktop.windows.is_empty();
+  let settings = &config.value.general.game_desktop;
+  if state.game_desktop.suspended
+    && state
+      .game_desktop
+      .next_topology_check
+      .is_none_or(|next| Instant::now() >= next)
+  {
+    if let Err(error) = state.game_desktop.refresh_topology(settings) {
+      state.game_desktop.report(&error);
+    }
+  }
+  restore_unassigned_games(
+    &mut state.game_desktop,
+    settings,
+    &mut state.ignored_windows,
+  );
   crate::commands::general::run_deferred_reload_commands(state, config)?;
   if state.game_desktop.on_games || state.game_desktop.needs_reconcile {
     state.workspace_animation = None;
@@ -615,7 +810,6 @@ pub fn poll(
   }
   sync_desktop_commands(state, config)?;
   activate_game(state)?;
-  let had_games = !state.game_desktop.windows.is_empty();
   let closed: Vec<_> = state
     .game_desktop
     .windows
@@ -626,8 +820,11 @@ pub fn poll(
     .map(|(id, _)| *id)
     .collect();
   for id in closed {
-    state.game_desktop.windows.remove(&id);
-    state.ignored_windows.retain(|w| w.id() != id);
+    state.game_desktop.forget_game(id);
+    state.ignored_windows.prune_destroyed(
+      id,
+      crate::events::window_lifecycle::Lifetime::observe,
+    );
   }
   if had_games && state.game_desktop.windows.is_empty() {
     state.game_desktop.empty_since = Some(Instant::now());
@@ -652,28 +849,52 @@ pub fn poll(
   if let Ok(foreground) = state.dispatcher.focused_window() {
     route_window(&foreground, state, config)?;
   }
-  if state.game_desktop.needs_reconcile
-    && !state.game_desktop.suspended
-    && !state.is_paused
+  reconcile_work(
+    state,
+    config,
+    |dispatcher| Ok(dispatcher.visible_windows()?),
+    |window| wm_platform::observed_window_desktop(window).ok(),
+  )
+}
+
+pub(crate) fn reconcile_work(
+  state: &mut WmState,
+  config: &mut UserConfig,
+  candidates: impl FnOnce(
+    &wm_platform::Dispatcher,
+  ) -> anyhow::Result<Vec<NativeWindow>>,
+  owner: impl Fn(&NativeWindow) -> Option<u128>,
+) -> anyhow::Result<()> {
+  if !state.game_desktop.needs_reconcile
+    || state.game_desktop.suspended
+    || state.is_paused
   {
-    state.game_desktop.needs_reconcile = false;
-    // Do not replay native cloak events from the desktop switch.
-    for window in state.dispatcher.visible_windows()? {
-      if state.window_from_native(&window).is_none()
-        && !state.ignored_windows.contains(&window)
-      {
-        crate::commands::window::manage_window(
-          window, None, state, config,
-        )?;
-      }
-    }
-    state
-      .pending_sync
-      .queue_container_to_redraw(state.root_container.clone());
-    state.pending_sync.queue_focus_change();
-    crate::commands::general::platform_sync(state, config)?;
+    return Ok(());
   }
-  Ok(())
+  // Use current observations after returning to Work. Shell cloak events
+  // queued during the switch describe the old desktop.
+  let candidates = candidates(&state.dispatcher)?;
+  if let Some(home) = state.game_desktop.home {
+    let moved = state.windows().into_iter().filter(|window| {
+      owner(&window.native()).is_some_and(|owner| owner != home)
+    });
+    for window in moved {
+      crate::commands::window::unmanage_window(window, state)?;
+    }
+  }
+  for window in candidates {
+    if state.window_from_native(&window).is_none()
+      && !state.ignored_windows.contains(&window)
+    {
+      crate::commands::window::manage_window(window, None, state, config)?;
+    }
+  }
+  state.game_desktop.needs_reconcile = false;
+  state
+    .pending_sync
+    .queue_container_to_redraw(state.root_container.clone());
+  state.pending_sync.queue_focus_change();
+  crate::commands::general::platform_sync(state, config)
 }
 
 /// Restores desktop UI if the window manager exits while the games bar is
@@ -719,6 +940,10 @@ pub fn return_to_work(
     state.game_desktop.on_games,
     "Not on the games desktop."
   );
+  #[cfg(not(test))]
+  state
+    .game_desktop
+    .refresh_topology(&config.value.general.game_desktop)?;
   let home = state.game_desktop.home.ok_or_else(|| {
     anyhow::anyhow!("No working Windows desktop is configured.")
   })?;
@@ -759,17 +984,9 @@ pub fn toggle(
     .game_desktop
     .destination(&config.value.general.game_desktop)?;
   let target = if state.game_desktop.on_games {
-    let desktops = wm_platform::native_desktops()?;
-    state
-      .game_desktop
-      .home
-      .filter(|id| desktops.iter().any(|d| d.id == *id))
-      .or_else(|| {
-        desktops.iter().find(|d| d.id != destination).map(|d| d.id)
-      })
-      .ok_or_else(|| {
-        anyhow::anyhow!("No working Windows desktop exists.")
-      })?
+    state.game_desktop.home.ok_or_else(|| {
+      anyhow::anyhow!("No working Windows desktop exists.")
+    })?
   } else {
     destination
   };
@@ -790,6 +1007,167 @@ pub fn toggle(
 mod tests {
   use super::*;
   use crate::traits::CommonGetters;
+
+  #[test]
+  fn removing_work_reanchors_only_after_windows_reports_the_new_topology()
+  {
+    let settings = GameDesktopConfig {
+      enabled: true,
+      work_desktop: Some(uuid::Uuid::from_u128(1).to_string()),
+      ..Default::default()
+    };
+    let preferred = work_preference(&settings).unwrap();
+    let work = NativeDesktop {
+      id: 1,
+      name: "Praca".into(),
+    };
+    let games = NativeDesktop {
+      id: 2,
+      name: "Gry".into(),
+    };
+    let fallback = NativeDesktop {
+      id: 3,
+      name: "Pulpit 3".into(),
+    };
+    let mut state = GameDesktopState::default();
+    state
+      .observe_topology(
+        &settings,
+        preferred,
+        1,
+        &[work.clone(), games.clone(), fallback.clone()],
+      )
+      .unwrap();
+    state.observe_desktop(2);
+    state
+      .observe_topology(
+        &settings,
+        preferred,
+        2,
+        &[work, games.clone(), fallback.clone()],
+      )
+      .unwrap();
+    assert_eq!(state.home, Some(1));
+    assert!(state.suspended);
+    assert!(state.on_games);
+    assert!(state
+      .observe_topology(
+        &settings,
+        preferred,
+        2,
+        std::slice::from_ref(&fallback)
+      )
+      .is_err());
+    assert_eq!(state.home, Some(1));
+
+    state
+      .observe_topology(
+        &settings,
+        preferred,
+        2,
+        std::slice::from_ref(&games),
+      )
+      .unwrap();
+    assert!(state.home.is_none());
+    assert!(state.suspended);
+    assert!(!state.needs_reconcile);
+
+    state
+      .observe_topology(
+        &settings,
+        preferred,
+        2,
+        &[games.clone(), fallback.clone()],
+      )
+      .unwrap();
+    assert_eq!(state.home, Some(3));
+    assert!(state.suspended);
+    state.observe_desktop(3);
+    assert!(!state.suspended);
+    assert!(!state.on_games);
+    assert!(state.needs_reconcile);
+    state
+      .observe_topology(&settings, preferred, 3, &[games, fallback])
+      .unwrap();
+    assert_eq!(state.home, Some(3));
+  }
+
+  #[test]
+  fn removing_manual_assignment_retries_home_move_and_cancels_game_activation(
+  ) {
+    let mut settings = GameDesktopConfig {
+      enabled: true,
+      game_processes: vec!["Manual.exe".into()],
+      ..Default::default()
+    };
+    let mut state = GameDesktopState {
+      home: Some(1),
+      games: Some(2),
+      ..Default::default()
+    };
+    let manual = WindowId(11);
+    let automatic = WindowId(12);
+    for (id, manual_process) in
+      [(manual, Some("manual".into())), (automatic, None)]
+    {
+      state.windows.insert(
+        id,
+        RoutedGame {
+          window: NativeWindow::mock_with_id(id.0),
+          identity: Some(format!("process-{}", id.0)),
+          manual_process,
+        },
+      );
+    }
+    state.last_game = Some(manual);
+    state.observe_desktop(2);
+    assert!(state.activation.is_some());
+    for id in [manual, automatic] {
+      assert!(!restore_unassigned_game(
+        &mut state,
+        id,
+        &settings,
+        |_, _, _| panic!("still a game")
+      )
+      .unwrap());
+    }
+    settings.game_processes.clear();
+    assert!(!restore_unassigned_game(
+      &mut state,
+      automatic,
+      &settings,
+      |_, _, _| panic!("automatic game")
+    )
+    .unwrap());
+    assert!(restore_unassigned_game(
+      &mut state,
+      manual,
+      &settings,
+      |_, _, _| anyhow::bail!("shell refused move")
+    )
+    .is_err());
+    assert!(state.windows.contains_key(&manual));
+    assert!(state.activation.is_some());
+    assert!(!state.needs_reconcile);
+    assert!(restore_unassigned_game(
+      &mut state,
+      manual,
+      &settings,
+      |game, home, games| {
+        assert_eq!(game.window.id(), manual);
+        assert_eq!((home, games), (1, 2));
+        Ok(true)
+      }
+    )
+    .unwrap());
+    assert!(!state.windows.contains_key(&manual));
+    assert!(state.windows.contains_key(&automatic));
+    assert!(state.activation.is_none());
+    assert!(state.last_game.is_none());
+    assert!(state.needs_reconcile);
+    assert!(state.suspended);
+    assert!(state.on_games);
+  }
 
   fn assigned_application_fixture() -> (
     GameDesktopState,
@@ -1053,6 +1431,7 @@ mod tests {
         RoutedGame {
           window: NativeWindow::mock_with_id(id),
           identity: Some(format!("process-{id}")),
+          manual_process: None,
         },
       );
     }

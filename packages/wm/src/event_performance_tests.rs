@@ -22,6 +22,9 @@ pub struct FakeObserver {
   pub foreground: NativeWindow,
   pub reads: usize,
   pub title: String,
+  pub minimized: Result<bool, String>,
+  pub lifetime: crate::events::window_lifecycle::Lifetime,
+  pub displays: Result<crate::events::DisplaySnapshot, String>,
 }
 impl Observer for FakeObserver {
   fn frame(&mut self, _: &NativeWindow) -> Result<Rect, String> {
@@ -43,6 +46,20 @@ impl Observer for FakeObserver {
   fn title(&mut self, _: &NativeWindow) -> Result<String, String> {
     self.reads += 1;
     Ok(self.title.clone())
+  }
+  fn minimized(&mut self, _: &NativeWindow) -> Result<bool, String> {
+    self.minimized.clone()
+  }
+  fn lifetime(
+    &mut self,
+    _: &NativeWindow,
+  ) -> crate::events::window_lifecycle::Lifetime {
+    self.lifetime.clone()
+  }
+  fn displays(
+    &mut self,
+  ) -> anyhow::Result<crate::events::DisplaySnapshot> {
+    self.displays.clone().map_err(anyhow::Error::msg)
   }
 }
 
@@ -97,6 +114,12 @@ fn fixture(
     foreground: native.clone(),
     reads: 0,
     title: "A".into(),
+    minimized: Ok(false),
+    lifetime: crate::events::window_lifecycle::Lifetime::Live {
+      process: None,
+      class: None,
+    },
+    displays: Ok(Vec::new()),
   };
   (
     crate::layout_integration_tests::manager(state),
@@ -271,8 +294,8 @@ fn corner_placement_does_not_wait_for_visibility_acknowledgement() {
     now + Duration::from_millis(16),
   );
   assert!(matches!(decision, event_preparation::Decision::Transaction));
-  assert!(reads.visible.is_none());
-  assert_eq!(observer.reads, 0);
+  assert!(reads.visible.is_some());
+  assert_eq!(observer.reads, 1);
 }
 
 #[test]

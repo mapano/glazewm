@@ -37,10 +37,10 @@ use crate::{
   },
   events::{
     handle_display_settings_changed, handle_mouse_move,
-    handle_window_destroyed, handle_window_focused, handle_window_hidden,
-    handle_window_minimize_ended, handle_window_minimized,
-    handle_window_moved_or_resized, handle_window_shown,
+    handle_window_focused, handle_window_minimize_ended,
+    handle_window_minimized, handle_window_moved_or_resized,
     handle_window_title_changed,
+    window_lifecycle::{self, VisibilityEvent},
   },
   ipc_server::IpcServer,
   models::{Container, WorkspaceTarget},
@@ -149,15 +149,17 @@ impl WindowManager {
     observer: &mut impl crate::event_preparation::Observer,
     now: std::time::Instant,
   ) -> anyhow::Result<()> {
-    // Destruction must invalidate ignores even when desktop
-    // isolation/paused handling suppresses the rest of the event.
-    // HWNDs can be reused quickly.
+    // Drop expired ignores even when paused or gaming. A late notification
+    // can name a handle that already belongs to a newer ignored window.
     if let PlatformEvent::Window(WindowEvent::Destroyed {
       window_id,
       ..
     }) = &event
     {
-      self.state.ignored_windows.remove_id(*window_id);
+      self
+        .state
+        .ignored_windows
+        .prune_destroyed(*window_id, |window| observer.lifetime(window));
     }
     #[cfg(target_os = "windows")]
     if crate::game_desktop::suppress_event(&event, &mut self.state, config)
@@ -355,7 +357,10 @@ impl WindowManager {
 
     match event {
       PlatformEvent::DisplaySettingsChanged => {
-        handle_display_settings_changed(state, config)
+        if let Some(displays) = reads.displays {
+          handle_display_settings_changed(state, config, displays)?;
+        }
+        Ok(())
       }
       PlatformEvent::Keybinding(keybinding_event) => {
         // Find the keybinding config that matches this keybinding.
@@ -411,12 +416,26 @@ impl WindowManager {
           window,
           is_cloak_event,
           ..
-        } => handle_window_shown(window, is_cloak_event, state, config),
+        } => window_lifecycle::visibility_changed(
+          VisibilityEvent::Shown,
+          window,
+          is_cloak_event,
+          reads,
+          state,
+          config,
+        ),
         WindowEvent::Hidden {
           window,
           is_cloak_event,
           ..
-        } => handle_window_hidden(&window, is_cloak_event, state, config),
+        } => window_lifecycle::visibility_changed(
+          VisibilityEvent::Hidden,
+          window,
+          is_cloak_event,
+          reads,
+          state,
+          config,
+        ),
         WindowEvent::MovedOrResized {
           window,
           is_interactive_start,
@@ -440,7 +459,7 @@ impl WindowManager {
           handle_window_title_changed(&window, state, config, reads.title)
         }
         WindowEvent::Destroyed { window_id, .. } => {
-          handle_window_destroyed(window_id, state)
+          window_lifecycle::destroyed(window_id, reads.lifetime, state)
         }
       },
     }?;

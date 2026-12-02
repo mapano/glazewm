@@ -4,6 +4,8 @@
 use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{NativeWindow, WindowId};
 
+use crate::events::window_lifecycle::Lifetime;
+
 #[derive(Clone)]
 struct Entry {
   window: NativeWindow,
@@ -48,6 +50,31 @@ impl IgnoredWindows {
 
   pub fn remove_id(&mut self, id: WindowId) {
     self.0.retain(|entry| entry.window.id() != id);
+  }
+
+  pub(crate) fn prune_destroyed(
+    &mut self,
+    id: WindowId,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    mut observe: impl FnMut(&NativeWindow) -> Lifetime,
+  ) {
+    #[cfg(target_os = "windows")]
+    self.0.retain(|entry| {
+      if entry.window.id() != id {
+        return true;
+      }
+      let lifetime = observe(&entry.window);
+      !matches!(lifetime, Lifetime::Closed)
+        && !lifetime.proves_replacement(
+          entry.identity.as_deref(),
+          entry.class.as_deref(),
+        )
+    });
+    #[cfg(not(target_os = "windows"))]
+    {
+      let _ = observe;
+      self.remove_id(id);
+    }
   }
 }
 
@@ -125,7 +152,15 @@ mod tests {
         class: Some("main".into()),
       },
     ]);
-    ignored.remove_id(a.id());
+    #[cfg(target_os = "windows")]
+    {
+      ignored.prune_destroyed(a.id(), |_| Lifetime::Live {
+        process: Some("process".into()),
+        class: Some("main".into()),
+      });
+      assert_eq!(ignored.0.len(), 2);
+    }
+    ignored.prune_destroyed(a.id(), |_| Lifetime::Closed);
     assert_eq!(ignored.0.len(), 1);
     assert_eq!(ignored.0[0].window, b);
   }
