@@ -25,8 +25,8 @@ use wm_platform::{
 };
 
 use crate::{
-  ipc_server::IpcServer, sys_tray::SystemTray, traits::CommonGetters,
-  user_config::UserConfig, wm::WindowManager,
+  ipc_server::IpcServer, sys_tray::SystemTray, user_config::UserConfig,
+  wm::WindowManager,
 };
 
 mod commands;
