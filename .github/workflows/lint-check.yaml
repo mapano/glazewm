@@ -5,6 +5,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
+env:
+  LINT_TOOLCHAIN: nightly-2026-12-02
+
 jobs:
   lint-check:
     strategy:
@@ -30,16 +33,16 @@ jobs:
         with:
           components: clippy, rustfmt
           targets: ${{ matrix.target }}
-          toolchain: nightly
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
 
       - uses: swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3
         with:
           shared-key: ${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Check formatting (rustfmt)
-        run: cargo fmt --all --check
+        run: cargo +${{ env.LINT_TOOLCHAIN }} fmt --all --check
 
       # T12 tracks the existing lint warnings. Keep them visible and fail
       # on compilation errors, correctness findings and suspicious code.
       - name: Check linting (clippy)
-        run: cargo clippy --locked --target ${{ matrix.target }} ${{ matrix.scope }} --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious
+        run: cargo +${{ env.LINT_TOOLCHAIN }} clippy --locked --target ${{ matrix.target }} ${{ matrix.scope }} --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious

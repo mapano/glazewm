@@ -130,7 +130,8 @@ fn cleanup_recovers_a_missed_application_after_transient_admission_failure(
     },
   )
   .unwrap();
-  assert_eq!(attempts, 3); // Existing and already recovered HWNDs are skipped.
+  // Existing and already recovered HWNDs are skipped.
+  assert_eq!(attempts, 3);
   assert_eq!(
     wm.state
       .window_from_native(&native)
