@@ -79,51 +79,90 @@ pub fn window_native_desktop(
   window: &NativeWindow,
 ) -> crate::Result<u128> {
   initialize_com()?;
-  let public_owner = winvd::get_desktop_by_window(HWND(window.id().0 as *mut _))
-    .and_then(|desktop| desktop.get_id())
-    .map(|id| id.to_u128())
-    .map_err(desktop_error);
-  public_owner.or_else(|error| remembered_window_desktop(window).ok_or(error))
+  let public_owner =
+    winvd::get_desktop_by_window(HWND(window.id().0 as *mut _))
+      .and_then(|desktop| desktop.get_id())
+      .map(|id| id.to_u128())
+      .map_err(desktop_error);
+  public_owner
+    .or_else(|error| remembered_window_desktop(window).ok_or(error))
 }
 
 /// Stores only ownership on the live HWND, never a layout or disk history.
-/// Windows removes these properties when the window is destroyed, preventing
-/// reused handles from inheriting an old application's ownership.
-pub fn remember_window_desktop(window: &NativeWindow, owner: u128) -> crate::Result<()> {
-  use windows::{core::PCWSTR, Win32::{Foundation::{HANDLE, HWND}, UI::WindowsAndMessaging::{RemovePropW, SetPropW}}};
+/// Windows removes these properties when the window is destroyed,
+/// preventing reused handles from inheriting an old application's
+/// ownership.
+pub fn remember_window_desktop(
+  window: &NativeWindow,
+  owner: u128,
+) -> crate::Result<()> {
+  use windows::{
+    core::PCWSTR,
+    Win32::{
+      Foundation::{HANDLE, HWND},
+      UI::WindowsAndMessaging::{RemovePropW, SetPropW},
+    },
+  };
   let hwnd = HWND(window.id().0);
-  if owner == 0 { return Err(crate::Error::Platform("Cannot remember an empty desktop owner.".into())); }
-  if remembered_window_desktop(window) == Some(owner) { return Ok(()); }
+  if owner == 0 {
+    return Err(crate::Error::Platform(
+      "Cannot remember an empty desktop owner.".into(),
+    ));
+  }
+  if remembered_window_desktop(window) == Some(owner) {
+    return Ok(());
+  }
   let valid = ownership_property(8);
-  // Invalidate first: interrupted/failed writes must never publish a partial ID.
-  unsafe { let _ = RemovePropW(hwnd, PCWSTR(valid.as_ptr())); }
+  // Invalidate first: interrupted/failed writes must never publish a
+  // partial ID.
+  unsafe {
+    let _ = RemovePropW(hwnd, PCWSTR(valid.as_ptr()));
+  }
   for index in 0..8 {
     let name = ownership_property(index);
     let part = ((owner >> (index * 16)) & 0xffff) as isize + 1;
-    // SAFETY: Names are live NUL-terminated buffers. Values are integer tags,
-    // not owned handles; no allocation is attached to another process.
-    unsafe { SetPropW(hwnd, PCWSTR(name.as_ptr()), HANDLE(part))?; }
+    // SAFETY: Names are live NUL-terminated buffers. Values are integer
+    // tags, not owned handles; no allocation is attached to another
+    // process.
+    unsafe {
+      SetPropW(hwnd, PCWSTR(name.as_ptr()), HANDLE(part))?;
+    }
   }
-  unsafe { SetPropW(hwnd, PCWSTR(valid.as_ptr()), HANDLE(1))?; }
+  unsafe {
+    SetPropW(hwnd, PCWSTR(valid.as_ptr()), HANDLE(1))?;
+  }
   Ok(())
 }
 
 fn ownership_property(index: usize) -> Vec<u16> {
-  format!("GlazeWM.NativeDesktop.v1.{index}").encode_utf16().chain(Some(0)).collect()
+  format!("GlazeWM.NativeDesktop.v1.{index}")
+    .encode_utf16()
+    .chain(Some(0))
+    .collect()
 }
 
-pub(crate) fn remembered_window_desktop(window: &NativeWindow) -> Option<u128> {
-  use windows::{core::PCWSTR, Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetPropW}};
+pub(crate) fn remembered_window_desktop(
+  window: &NativeWindow,
+) -> Option<u128> {
+  use windows::{
+    core::PCWSTR,
+    Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetPropW},
+  };
   let read = |index| {
     let name = ownership_property(index);
-    // SAFETY: Read-only lookup on the supplied HWND with a live string buffer.
+    // SAFETY: Read-only lookup on the supplied HWND with a live string
+    // buffer.
     unsafe { GetPropW(HWND(window.id().0), PCWSTR(name.as_ptr())).0 }
   };
-  if read(8) != 1 { return None; }
+  if read(8) != 1 {
+    return None;
+  }
   let mut owner = 0u128;
   for index in 0..8 {
     let part = read(index);
-    if !(1..=65536).contains(&part) { return None; }
+    if !(1..=65536).contains(&part) {
+      return None;
+    }
     owner |= ((part - 1) as u128) << (index * 16);
   }
   (owner != 0 && read(8) == 1).then_some(owner)
@@ -142,8 +181,11 @@ pub fn move_to_native_desktop(
   )
   .map_err(desktop_error)?;
   // A cached marker is not evidence that a move succeeded.
-  let confirmed = winvd::get_desktop_by_window(HWND(window.id().0 as *mut _))
-    .and_then(|desktop| desktop.get_id()).map_err(desktop_error)?.to_u128();
+  let confirmed =
+    winvd::get_desktop_by_window(HWND(window.id().0 as *mut _))
+      .and_then(|desktop| desktop.get_id())
+      .map_err(desktop_error)?
+      .to_u128();
   if confirmed != id {
     return Err(crate::Error::Platform(
       "Shell did not confirm the window's destination desktop.".into(),
@@ -192,7 +234,8 @@ pub fn window_executable_path(
   Ok(String::from_utf16_lossy(&path[..length as usize]))
 }
 
-/// Requires confirmed ownership, including for cloaked/taskbar-hidden views.
+/// Requires confirmed ownership, including for cloaked/taskbar-hidden
+/// views.
 pub fn is_native_work_window(window: &NativeWindow, home: u128) -> bool {
   window_native_desktop(window).is_ok_and(|owner| owner == home)
 }

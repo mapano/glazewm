@@ -165,7 +165,8 @@ impl GeneralConfig {
 pub struct GameDesktopConfig {
   pub enabled: bool,
   pub name: String,
-  /// Stable native desktop owned by GlazeWM, independent of current focus.
+  /// Stable native desktop owned by GlazeWM, independent of current
+  /// focus.
   pub work_desktop: Option<String>,
   /// Additional game installation roots, matched on directory boundaries.
   pub game_directories: Vec<String>,
@@ -178,7 +179,15 @@ pub struct GameDesktopConfig {
 
 impl Default for GameDesktopConfig {
   fn default() -> Self {
-    Self { enabled: false, name: "Gry".into(), work_desktop: None, game_directories: Vec::new(), game_processes: Vec::new(), enter_commands: Vec::new(), leave_commands: Vec::new() }
+    Self {
+      enabled: false,
+      name: "Gry".into(),
+      work_desktop: None,
+      game_directories: Vec::new(),
+      game_processes: Vec::new(),
+      enter_commands: Vec::new(),
+      leave_commands: Vec::new(),
+    }
   }
 }
 

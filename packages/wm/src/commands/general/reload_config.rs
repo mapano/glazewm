@@ -42,10 +42,18 @@ pub fn reload_config(
     let new_method = config.hide_method_for(&window);
     if old_method != new_method {
       // Native effects must wait behind platform_sync's desktop guard.
-      state.pending_sync.queue_reload_reset(window.id(), ReloadReset {
-        visibility: true, taskbar: true, ..ReloadReset::default()
-      });
-      state.layout_memory.sync_tasks.cancel(window.id(), crate::sync_tasks::Operation::ReloadReset);
+      state.pending_sync.queue_reload_reset(
+        window.id(),
+        ReloadReset {
+          visibility: true,
+          taskbar: true,
+          ..ReloadReset::default()
+        },
+      );
+      state
+        .layout_memory
+        .sync_tasks
+        .cancel(window.id(), crate::sync_tasks::Operation::ReloadReset);
     }
   }
 
@@ -57,10 +65,17 @@ pub fn reload_config(
     && config.value.general.show_all_in_taskbar
   {
     for window in state.windows() {
-      state.pending_sync.queue_reload_reset(window.id(), ReloadReset {
-        taskbar: true, ..ReloadReset::default()
-      });
-      state.layout_memory.sync_tasks.cancel(window.id(), crate::sync_tasks::Operation::ReloadReset);
+      state.pending_sync.queue_reload_reset(
+        window.id(),
+        ReloadReset {
+          taskbar: true,
+          ..ReloadReset::default()
+        },
+      );
+      state
+        .layout_memory
+        .sync_tasks
+        .cancel(window.id(), crate::sync_tasks::Operation::ReloadReset);
     }
   }
 
@@ -84,7 +99,9 @@ pub fn reload_config(
   });
 
   // Run config reload commands.
-  state.pending_sync.defer_reload_commands(config.value.general.config_reload_commands.clone());
+  state.pending_sync.defer_reload_commands(
+    config.value.general.config_reload_commands.clone(),
+  );
   run_deferred_reload_commands(state, config)?;
 
   #[cfg(target_os = "windows")]
@@ -94,8 +111,13 @@ pub fn reload_config(
     // The selected app can already be fullscreen behind the assignment
     // dialog. Reclassify once rather than waiting for another focus event.
     for window in state.dispatcher.visible_windows()? {
-      if let Err(error) = crate::game_desktop::route_window(&window, state, config) {
-        warn!(?error, "Could not reclassify application after config reload");
+      if let Err(error) =
+        crate::game_desktop::route_window(&window, state, config)
+      {
+        warn!(
+          ?error,
+          "Could not reclassify application after config reload"
+        );
       }
     }
   }
@@ -104,15 +126,26 @@ pub fn reload_config(
 }
 
 pub(crate) fn run_deferred_reload_commands(
-  state: &mut WmState, config: &mut UserConfig,
+  state: &mut WmState,
+  config: &mut UserConfig,
 ) -> anyhow::Result<()> {
   #[cfg(target_os = "windows")]
-  if state.game_desktop.suspended { return Ok(()); }
-  if state.is_paused { return Ok(()); }
+  if state.game_desktop.suspended {
+    return Ok(());
+  }
+  if state.is_paused {
+    return Ok(());
+  }
   let commands = state.pending_sync.take_reload_commands();
-  if commands.is_empty() { return Ok(()); }
-  WindowManager::run_commands(&commands,
-    state.focused_container().context("No focused container.")?, state, config)?;
+  if commands.is_empty() {
+    return Ok(());
+  }
+  WindowManager::run_commands(
+    &commands,
+    state.focused_container().context("No focused container.")?,
+    state,
+    config,
+  )?;
   Ok(())
 }
 
@@ -201,10 +234,17 @@ fn update_window_effects(
     && old_window_effects.focused_window.border.enabled
   {
     if let Ok(window) = focused_container.as_window_container() {
-      state.pending_sync.queue_reload_reset(window.id(), ReloadReset {
-        border: true, ..ReloadReset::default()
-      });
-      state.layout_memory.sync_tasks.cancel(window.id(), crate::sync_tasks::Operation::ReloadReset);
+      state.pending_sync.queue_reload_reset(
+        window.id(),
+        ReloadReset {
+          border: true,
+          ..ReloadReset::default()
+        },
+      );
+      state
+        .layout_memory
+        .sync_tasks
+        .cancel(window.id(), crate::sync_tasks::Operation::ReloadReset);
     }
   }
 
@@ -217,10 +257,17 @@ fn update_window_effects(
       .filter(|window| window.id() != focused_container.id());
 
     for window in unfocused_windows {
-      state.pending_sync.queue_reload_reset(window.id(), ReloadReset {
-        border: true, ..ReloadReset::default()
-      });
-      state.layout_memory.sync_tasks.cancel(window.id(), crate::sync_tasks::Operation::ReloadReset);
+      state.pending_sync.queue_reload_reset(
+        window.id(),
+        ReloadReset {
+          border: true,
+          ..ReloadReset::default()
+        },
+      );
+      state
+        .layout_memory
+        .sync_tasks
+        .cancel(window.id(), crate::sync_tasks::Operation::ReloadReset);
     }
   }
 
@@ -231,18 +278,22 @@ fn update_window_effects(
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-  use super::*;
   use wm_common::{HideMethod, InvokeCommand};
 
+  use super::*;
+
   #[test]
-  fn game_desktop_reload_defers_visibility_taskbar_borders_and_reload_commands() {
-    let (mut state, mut config, _, _, a, b) = crate::layout_integration_tests::fixture();
+  fn game_desktop_reload_defers_visibility_taskbar_borders_and_reload_commands(
+  ) {
+    let (mut state, mut config, _, _, a, b) =
+      crate::layout_integration_tests::fixture();
     config.value.general.game_desktop.enabled = true;
     config.value.general.hide_method = HideMethod::Cloak;
     config.value.general.show_all_in_taskbar = false;
     config.value.window_effects.focused_window.border.enabled = true;
     config.value.window_effects.other_windows.border.enabled = true;
-    let directory = std::env::temp_dir().join(format!("glazewm-reload-game-{}", uuid::Uuid::new_v4()));
+    let directory = std::env::temp_dir()
+      .join(format!("glazewm-reload-game-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
     config.path = directory.join("config.yaml");
     std::fs::write(&config.path, "general:\n  game_desktop: {enabled: true}\n  hide_method: hide\n  show_all_in_taskbar: true\n  config_reload_commands: ['wm-redraw']\nwindow_behavior:\n  tiling_method: bsp\nwindow_effects:\n  focused_window:\n    border: {enabled: false}\n  other_windows:\n    border: {enabled: false}\nworkspaces:\n  - name: '1'\n  - name: '2'\n").unwrap();
@@ -250,9 +301,14 @@ mod tests {
     reload_config(&mut state, &mut config).unwrap();
     assert_eq!(config.value.general.hide_method, HideMethod::Hide);
     for id in [a.id(), b.id()] {
-      assert_eq!(state.pending_sync.reload_resets().get(&id), Some(&ReloadReset {
-        visibility: true, taskbar: true, border: true,
-      }));
+      assert_eq!(
+        state.pending_sync.reload_resets().get(&id),
+        Some(&ReloadReset {
+          visibility: true,
+          taskbar: true,
+          border: true,
+        })
+      );
     }
     crate::commands::general::platform_sync(&mut state, &config).unwrap();
     assert_eq!(state.test_platform_sync.attempts, 0);

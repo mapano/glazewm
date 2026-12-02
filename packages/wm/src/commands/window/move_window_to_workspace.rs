@@ -28,7 +28,10 @@ pub fn move_window_to_workspace(
       if *name == current_workspace.config().name
         && !config.value.general.toggle_workspace_on_refocus
   ) {
-    (Some(current_workspace.config().name), Some(current_workspace.clone()))
+    (
+      Some(current_workspace.config().name),
+      Some(current_workspace.clone()),
+    )
   } else {
     state.workspace_by_target(&current_workspace, target, config)?
   };
@@ -52,8 +55,13 @@ pub fn move_window_to_workspace(
       // stale native bounds while already belonging to this workspace.
       // Reapply the current layout instead of treating the request as a
       // complete no-op, including an exhausted geometry request.
-      state.layout_memory.sync_tasks.cancel(window.id(), crate::sync_tasks::Operation::Geometry);
-      state.pending_sync.queue_container_to_redraw(current_workspace);
+      state
+        .layout_memory
+        .sync_tasks
+        .cancel(window.id(), crate::sync_tasks::Operation::Geometry);
+      state
+        .pending_sync
+        .queue_container_to_redraw(current_workspace);
       return Ok(());
     }
     anyhow::ensure!(

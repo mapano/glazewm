@@ -16,7 +16,8 @@ pub fn handle_window_title_changed(
   let found_window = state.window_from_native(native_window);
 
   // Missing windows are reconciled by the cleanup timer through normal
-  // admission guards; title-change storms must not force native management.
+  // admission guards; title-change storms must not force native
+  // management.
   if let Some(window) = found_window {
     info!("Window title changed: {window}");
 

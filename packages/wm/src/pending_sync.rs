@@ -105,7 +105,10 @@ impl PendingSync {
     self.reload_resets.remove(&id);
   }
 
-  pub fn defer_reload_commands(&mut self, commands: Vec<wm_common::InvokeCommand>) {
+  pub fn defer_reload_commands(
+    &mut self,
+    commands: Vec<wm_common::InvokeCommand>,
+  ) {
     self.deferred_reload_commands = commands;
   }
 

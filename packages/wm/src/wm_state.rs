@@ -788,9 +788,11 @@ impl Drop for WmState {
       #[cfg(target_os = "windows")]
       if self.game_desktop.home.is_some_and(|home| {
         wm_platform::current_native_desktop().ok() != Some(home)
-          || wm_platform::window_native_desktop(&window.native()).is_ok_and(|owner| owner != home)
+          || wm_platform::window_native_desktop(&window.native())
+            .is_ok_and(|owner| owner != home)
       }) {
-        // Never show or reposition windows belonging to another native desktop.
+        // Never show or reposition windows belonging to another native
+        // desktop.
         continue;
       }
       // Redraw windows to their intended positions. On macOS, this will

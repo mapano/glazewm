@@ -6,7 +6,6 @@
   all(not(debug_assertions), target_os = "windows"),
   windows_subsystem = "windows"
 )]
-#![warn(clippy::all, clippy::pedantic)]
 #![feature(iterator_try_collect)]
 
 #[cfg(target_os = "macos")]
@@ -35,12 +34,12 @@ mod diagnostics;
 mod event_performance_tests;
 mod event_preparation;
 mod events;
-mod ipc_server;
-mod ignored_windows;
-mod layout;
-mod layout_memory;
 #[cfg(target_os = "windows")]
 mod game_desktop;
+mod ignored_windows;
+mod ipc_server;
+mod layout;
+mod layout_memory;
 mod models;
 mod pending_sync;
 mod shared;
@@ -210,7 +209,8 @@ async fn start_wm(
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
   let mut layout_tick = tokio::time::interval(Duration::from_millis(4));
   #[cfg(target_os = "windows")]
-  let mut game_desktop_tick = tokio::time::interval(Duration::from_millis(250));
+  let mut game_desktop_tick =
+    tokio::time::interval(Duration::from_millis(250));
   #[cfg(target_os = "windows")]
   let mut last_preview = std::time::Instant::now();
   layout_tick

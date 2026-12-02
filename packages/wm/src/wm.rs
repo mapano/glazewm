@@ -70,7 +70,10 @@ impl WindowManager {
 
     let mut state = WmState::new(dispatcher, event_tx, exit_tx);
     #[cfg(target_os = "windows")]
-    if let Err(error) = state.game_desktop.refresh(&config.value.general.game_desktop) {
+    if let Err(error) = state
+      .game_desktop
+      .refresh(&config.value.general.game_desktop)
+    {
       state.game_desktop.report(&error);
     }
     state.populate(config)?;
@@ -146,13 +149,19 @@ impl WindowManager {
     observer: &mut impl crate::event_preparation::Observer,
     now: std::time::Instant,
   ) -> anyhow::Result<()> {
-    // Destruction must invalidate ignores even when desktop isolation/paused
-    // handling suppresses the rest of the event. HWNDs can be reused quickly.
-    if let PlatformEvent::Window(WindowEvent::Destroyed { window_id, .. }) = &event {
+    // Destruction must invalidate ignores even when desktop
+    // isolation/paused handling suppresses the rest of the event.
+    // HWNDs can be reused quickly.
+    if let PlatformEvent::Window(WindowEvent::Destroyed {
+      window_id,
+      ..
+    }) = &event
+    {
       self.state.ignored_windows.remove_id(*window_id);
     }
     #[cfg(target_os = "windows")]
-    if crate::game_desktop::suppress_event(&event, &mut self.state, config) {
+    if crate::game_desktop::suppress_event(&event, &mut self.state, config)
+    {
       return Ok(());
     }
     // Keybindings enter through process_commands and own their
@@ -200,10 +209,11 @@ impl WindowManager {
       return Ok(());
     }
     let reason = format!("{event:?}");
-    self.transaction(config, reason, |wm, config| {
-      wm.process_event_inner(event, config, reads)
-    })
-    .map(|_| ())
+    self
+      .transaction(config, reason, |wm, config| {
+        wm.process_event_inner(event, config, reads)
+      })
+      .map(|_| ())
   }
 
   /// Reference path for differential tests: always takes the full
@@ -222,10 +232,11 @@ impl WindowManager {
       observer,
       std::time::Instant::now(),
     );
-    self.transaction(config, "reference event".into(), |wm, config| {
-      wm.process_event_inner(event, config, reads)
-    })
-    .map(|_| ())
+    self
+      .transaction(config, "reference event".into(), |wm, config| {
+        wm.process_event_inner(event, config, reads)
+      })
+      .map(|_| ())
   }
 
   /// Applies a mutation, validates it, then publishes and synchronizes.
@@ -233,25 +244,43 @@ impl WindowManager {
     &mut self,
     config: &mut UserConfig,
   ) -> anyhow::Result<()> {
-    self.transaction(config, "cleanup-invalid-windows".into(), |wm, _| {
-      wm.state.cleanup_invalid_windows()
-    })?;
+    self.transaction(
+      config,
+      "cleanup-invalid-windows".into(),
+      |wm, _| wm.state.cleanup_invalid_windows(),
+    )?;
     #[cfg(not(test))]
     {
       #[cfg(target_os = "windows")]
       {
-        self.state.game_desktop.refresh(&config.value.general.game_desktop)?;
-        if self.state.game_desktop.suspended { return Ok(()); }
+        self
+          .state
+          .game_desktop
+          .refresh(&config.value.general.game_desktop)?;
+        if self.state.game_desktop.suspended {
+          return Ok(());
+        }
       }
-      // WinEvent delivery and shell ownership are not atomic at app startup.
-      // Reconcile visible candidates every existing cleanup tick (5 seconds),
-      // using the SAME admission guards/rules, never a force-manage bypass.
-      let candidates = self.state.dispatcher.visible_windows()?.into_iter()
+      // WinEvent delivery and shell ownership are not atomic at app
+      // startup. Reconcile visible candidates every existing cleanup
+      // tick (5 seconds), using the SAME admission guards/rules,
+      // never a force-manage bypass.
+      let candidates = self
+        .state
+        .dispatcher
+        .visible_windows()?
+        .into_iter()
         .filter(|window| window.is_visible().ok() == Some(true))
         .collect::<Vec<_>>();
-      self.reconcile_unmanaged_windows(candidates, config, |window, state, config| {
-        crate::commands::window::manage_window(window, None, state, config)
-      })?;
+      self.reconcile_unmanaged_windows(
+        candidates,
+        config,
+        |window, state, config| {
+          crate::commands::window::manage_window(
+            window, None, state, config,
+          )
+        },
+      )?;
     }
     Ok(())
   }
@@ -260,19 +289,33 @@ impl WindowManager {
     &mut self,
     candidates: Vec<wm_platform::NativeWindow>,
     config: &mut UserConfig,
-    mut admit: impl FnMut(wm_platform::NativeWindow, &mut WmState, &mut UserConfig) -> anyhow::Result<()>,
+    mut admit: impl FnMut(
+      wm_platform::NativeWindow,
+      &mut WmState,
+      &mut UserConfig,
+    ) -> anyhow::Result<()>,
   ) -> anyhow::Result<()> {
-    if self.state.is_paused { return Ok(()); }
+    if self.state.is_paused {
+      return Ok(());
+    }
     #[cfg(target_os = "windows")]
-    if self.state.game_desktop.suspended { return Ok(()); }
+    if self.state.game_desktop.suspended {
+      return Ok(());
+    }
     for native in candidates {
       if self.state.window_from_native(&native).is_some()
-        || self.state.ignored_windows.contains(&native) { continue; }
-      // A failed candidate rolls back independently; it cannot lose another
-      // application's successful recovery or published WindowManaged event.
-      if let Err(error) = self.transaction(config, "reconcile-unmanaged-window".into(), |wm, config| {
-        admit(native.clone(), &mut wm.state, config)
-      }) {
+        || self.state.ignored_windows.contains(&native)
+      {
+        continue;
+      }
+      // A failed candidate rolls back independently; it cannot lose
+      // another application's successful recovery or published
+      // WindowManaged event.
+      if let Err(error) = self.transaction(
+        config,
+        "reconcile-unmanaged-window".into(),
+        |wm, config| admit(native.clone(), &mut wm.state, config),
+      ) {
         tracing::warn!(hwnd = native.id().0, error = %error,
           "Window admission reconciliation failed; will retry on next cleanup");
       }
@@ -329,10 +372,20 @@ impl WindowManager {
         if let Some(commands) = commands {
           #[cfg(target_os = "windows")]
           if self.state.game_desktop.suspended
-            && !(self.state.game_desktop.on_games && crate::game_desktop::workspace_return_target(&commands).is_some())
-            && !commands.iter().all(|command| matches!(
-            command, InvokeCommand::WmToggleGameDesktop | InvokeCommand::WmExit | InvokeCommand::WmReloadConfig
-          )) { return Ok(()); }
+            && !(self.state.game_desktop.on_games
+              && crate::game_desktop::workspace_return_target(&commands)
+                .is_some())
+            && !commands.iter().all(|command| {
+              matches!(
+                command,
+                InvokeCommand::WmToggleGameDesktop
+                  | InvokeCommand::WmExit
+                  | InvokeCommand::WmReloadConfig
+              )
+            })
+          {
+            return Ok(());
+          }
           self.process_commands(&commands, None, config)?;
         }
 
@@ -412,14 +465,30 @@ impl WindowManager {
     }
     #[cfg(target_os = "windows")]
     {
-      if let Err(error) = self.state.game_desktop.refresh(&config.value.general.game_desktop) {
+      if let Err(error) = self
+        .state
+        .game_desktop
+        .refresh(&config.value.general.game_desktop)
+      {
         self.state.game_desktop.report(&error);
       }
       if self.state.game_desktop.on_games {
-        if let Some(name) = crate::game_desktop::workspace_return_target(commands) {
-          anyhow::ensure!(config.value.workspaces.iter().any(|workspace| workspace.name == name)
-            || self.state.workspace_by_name(name).is_some(), "Unknown workspace: {name}");
-          same_workspace_return = self.state.focused_container().and_then(|container| container.workspace())
+        if let Some(name) =
+          crate::game_desktop::workspace_return_target(commands)
+        {
+          anyhow::ensure!(
+            config
+              .value
+              .workspaces
+              .iter()
+              .any(|workspace| workspace.name == name)
+              || self.state.workspace_by_name(name).is_some(),
+            "Unknown workspace: {name}"
+          );
+          same_workspace_return = self
+            .state
+            .focused_container()
+            .and_then(|container| container.workspace())
             .is_some_and(|workspace| workspace.config().name == name);
           crate::game_desktop::return_to_work(&mut self.state, config)?;
         }
@@ -433,7 +502,8 @@ impl WindowManager {
       // backoff.
       wm.state.layout_memory.reset_global_sync_failure();
       // An explicit target on Games must select that workspace even when
-      // toggle_workspace_on_refocus is enabled for ordinary Work shortcuts.
+      // toggle_workspace_on_refocus is enabled for ordinary Work
+      // shortcuts.
       let result = if same_workspace_return {
         wm.state.pending_sync.queue_focus_change();
         wm.state.root_container.id()
@@ -598,9 +668,15 @@ impl WindowManager {
       }
       InvokeCommand::WmToggleGameDesktop => {
         #[cfg(target_os = "windows")]
-        { crate::game_desktop::toggle(state, config) }
+        {
+          crate::game_desktop::toggle(state, config)
+        }
         #[cfg(not(target_os = "windows"))]
-        { anyhow::bail!("Native game desktops are only available on Windows.") }
+        {
+          anyhow::bail!(
+            "Native game desktops are only available on Windows."
+          )
+        }
       }
       InvokeCommand::WmLayoutUndo | InvokeCommand::WmLayoutRedo => {
         anyhow::ensure!(
@@ -1309,7 +1385,9 @@ impl WindowManager {
     ipc_server: &mut IpcServer,
   ) {
     #[cfg(target_os = "windows")]
-    if let Err(error) = crate::game_desktop::cleanup(&mut self.state, config) {
+    if let Err(error) =
+      crate::game_desktop::cleanup(&mut self.state, config)
+    {
       tracing::warn!("Failed to restore desktop UI: {error:#}");
     }
     if let Err(error) = Self::save_layout(&mut self.state, config) {

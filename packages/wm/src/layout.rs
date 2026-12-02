@@ -21,7 +21,10 @@ impl TreeCheckpoint {
   /// Captures a valid tree without following duplicate/cyclic references.
   pub fn capture(root: &Container) -> anyhow::Result<Self> {
     #[cfg(test)]
-    crate::event_performance_tests::CAPTURES.with(|c| { let (trees, snapshots) = c.get(); c.set((trees + 1, snapshots)); });
+    crate::event_performance_tests::CAPTURES.with(|c| {
+      let (trees, snapshots) = c.get();
+      c.set((trees + 1, snapshots));
+    });
     validate(root)?;
     let mut restore = Vec::new();
     let mut pending = vec![root.clone()];
@@ -75,7 +78,11 @@ pub fn validate(root: &Container) -> anyhow::Result<()> {
         "Child/parent mismatch: {}",
         child.id()
       );
-      ensure!(can_parent(&node, child), "Invalid parent kind for {}", child.id());
+      ensure!(
+        can_parent(&node, child),
+        "Invalid parent kind for {}",
+        child.id()
+      );
     }
     let focus = node.borrow_child_focus_order();
     let focus_ids = focus.iter().copied().collect::<HashSet<_>>();
@@ -112,7 +119,10 @@ pub fn validate(root: &Container) -> anyhow::Result<()> {
         (sum - 1.0).abs() < 0.001,
         "Tiling sizes do not sum to one: {sum}; parent={}; children={:?}",
         node.id(),
-        tiling.iter().map(|child| (child.id(), child.tiling_size())).collect::<Vec<_>>()
+        tiling
+          .iter()
+          .map(|child| (child.id(), child.tiling_size()))
+          .collect::<Vec<_>>()
       );
     }
     if !node.is_root() && node.id() != root.id() {

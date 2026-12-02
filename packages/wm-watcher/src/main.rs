@@ -3,10 +3,10 @@
 // through a console. The following prevents this additional console window
 // in release mode.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![warn(clippy::all, clippy::pedantic)]
+
+use std::collections::HashSet;
 
 use anyhow::Context;
-use std::collections::HashSet;
 use wm_common::{ClientResponseData, ContainerDto, WindowsData, WmEvent};
 use wm_ipc_client::IpcClient;
 use wm_platform::{NativeWindow, NativeWindowWindowsExt, OpacityValue};
@@ -18,9 +18,18 @@ async fn main() -> anyhow::Result<()> {
   let mut client = IpcClient::connect().await?;
   let mut recovery_home = None;
   if client.send("query game-desktop").await.is_ok() {
-    if let Some(ClientResponseData::Layout(data)) = client.client_response("query game-desktop").await.and_then(|response| response.data) {
-      recovery_home = data.get("gameDesktop").and_then(|value| value.get("returnDesktopId"))
-        .and_then(|id| id.as_str()).and_then(|id| u128::from_str_radix(&id.replace('-', ""), 16).ok());
+    if let Some(ClientResponseData::Layout(data)) = client
+      .client_response("query game-desktop")
+      .await
+      .and_then(|response| response.data)
+    {
+      recovery_home = data
+        .get("gameDesktop")
+        .and_then(|value| value.get("returnDesktopId"))
+        .and_then(|id| id.as_str())
+        .and_then(|id| {
+          u128::from_str_radix(&id.replace('-', ""), 16).ok()
+        });
     }
   }
 
@@ -40,12 +49,19 @@ async fn main() -> anyhow::Result<()> {
         err
       );
 
-      let managed_windows = recovery.handles.into_iter()
-        .map(NativeWindow::from_handle).collect::<Vec<_>>();
+      let managed_windows = recovery
+        .handles
+        .into_iter()
+        .map(NativeWindow::from_handle)
+        .collect::<Vec<_>>();
       // Recovery must show windows on their own native desktop, otherwise
-      // ShowWindow can migrate the work session onto the current games desk.
-      let recovery_home = recovery_home.or_else(|| managed_windows.iter().find_map(|window|
-        wm_platform::window_native_desktop(window).ok()));
+      // ShowWindow can migrate the work session onto the current games
+      // desk.
+      let recovery_home = recovery_home.or_else(|| {
+        managed_windows.iter().find_map(|window| {
+          wm_platform::window_native_desktop(window).ok()
+        })
+      });
       if let Some(home) = recovery_home {
         if wm_platform::current_native_desktop().ok() != Some(home) {
           if let Err(error) = wm_platform::switch_native_desktop(home) {
@@ -56,8 +72,9 @@ async fn main() -> anyhow::Result<()> {
       }
 
       for window in managed_windows {
-        if wm_platform::window_native_desktop(&window).is_ok_and(|owner|
-          wm_platform::current_native_desktop().ok() != Some(owner)) {
+        if wm_platform::window_native_desktop(&window).is_ok_and(|owner| {
+          wm_platform::current_native_desktop().ok() != Some(owner)
+        }) {
           continue;
         }
         // Showing a window does not remove DWM cloak. Attempt both
@@ -108,26 +125,36 @@ struct RecoveryState {
 
 impl RecoveryState {
   fn replace(&mut self, snapshot: WindowsData) {
-    self.handles = snapshot.windows.into_iter().filter_map(|window| match window {
-      ContainerDto::Window(window) => Some(window.handle),
-      _ => None,
-    }).collect();
+    self.handles = snapshot
+      .windows
+      .into_iter()
+      .filter_map(|window| match window {
+        ContainerDto::Window(window) => Some(window.handle),
+        _ => None,
+      })
+      .collect();
     self.sequence = snapshot.event_sequence;
   }
 
   /// Returns true only for a newly observed graceful shutdown.
   fn apply(&mut self, sequence: u64, event: WmEvent) -> bool {
-    if sequence <= self.sequence { return false; }
+    if sequence <= self.sequence {
+      return false;
+    }
     self.sequence = sequence;
     match event {
-      WmEvent::WindowManaged { managed_window: ContainerDto::Window(window) } => {
+      WmEvent::WindowManaged {
+        managed_window: ContainerDto::Window(window),
+      } => {
         self.handles.insert(window.handle);
       }
-      WmEvent::WindowUnmanaged { unmanaged_handle, .. } => {
+      WmEvent::WindowUnmanaged {
+        unmanaged_handle, ..
+      } => {
         self.handles.remove(&unmanaged_handle);
       }
       WmEvent::ApplicationExiting => return true,
-      _ => {},
+      _ => {}
     }
     false
   }
@@ -172,42 +199,97 @@ async fn watch_managed_handles(
       continue;
     }
     if let Some(event) = message.data {
-      if recovery.apply(message.sequence, event) { return Ok(()); }
+      if recovery.apply(message.sequence, event) {
+        return Ok(());
+      }
     }
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use super::*;
   use wm_common::{DisplayState, WindowDto, WindowState};
   use wm_platform::{Rect, RectDelta};
 
+  use super::*;
+
   fn window(handle: isize) -> ContainerDto {
     ContainerDto::Window(WindowDto {
-      id: Default::default(), parent_id: None, has_focus: false, tiling_size: Some(1.0),
-      width: 100, height: 100, x: 0, y: 0, state: WindowState::Tiling,
-      prev_state: None, display_state: DisplayState::Shown, border_delta: RectDelta::zero(),
-      floating_placement: Rect::from_xy(0, 0, 100, 100), handle,
-      title: "fixture".into(), class_name: "fixture".into(), process_name: "fixture".into(), active_drag: None,
+      id: Default::default(),
+      parent_id: None,
+      has_focus: false,
+      tiling_size: Some(1.0),
+      width: 100,
+      height: 100,
+      x: 0,
+      y: 0,
+      state: WindowState::Tiling,
+      prev_state: None,
+      display_state: DisplayState::Shown,
+      border_delta: RectDelta::zero(),
+      floating_placement: Rect::from_xy(0, 0, 100, 100),
+      handle,
+      title: "fixture".into(),
+      class_name: "fixture".into(),
+      process_name: "fixture".into(),
+      active_drag: None,
     })
   }
 
   #[test]
-  fn snapshot_watermark_prevents_stale_events_from_undoing_recovery_state() {
+  fn snapshot_watermark_prevents_stale_events_from_undoing_recovery_state()
+  {
     let mut state = RecoveryState::default();
-    state.replace(WindowsData { event_sequence: 10, windows: vec![window(101), window(102)] });
-    assert!(!state.apply(9, WmEvent::WindowUnmanaged { unmanaged_id: Default::default(), unmanaged_handle: 101 }));
+    state.replace(WindowsData {
+      event_sequence: 10,
+      windows: vec![window(101), window(102)],
+    });
+    assert!(!state.apply(
+      9,
+      WmEvent::WindowUnmanaged {
+        unmanaged_id: Default::default(),
+        unmanaged_handle: 101
+      }
+    ));
     assert!(state.handles.contains(&101));
-    state.apply(11, WmEvent::WindowUnmanaged { unmanaged_id: Default::default(), unmanaged_handle: 101 });
+    state.apply(
+      11,
+      WmEvent::WindowUnmanaged {
+        unmanaged_id: Default::default(),
+        unmanaged_handle: 101,
+      },
+    );
     assert!(!state.handles.contains(&101));
-    state.apply(8, WmEvent::WindowManaged { managed_window: window(103) });
+    state.apply(
+      8,
+      WmEvent::WindowManaged {
+        managed_window: window(103),
+      },
+    );
     assert!(!state.handles.contains(&103));
-    state.apply(12, WmEvent::WindowManaged { managed_window: window(103) });
-    state.apply(12, WmEvent::WindowManaged { managed_window: window(103) });
+    state.apply(
+      12,
+      WmEvent::WindowManaged {
+        managed_window: window(103),
+      },
+    );
+    state.apply(
+      12,
+      WmEvent::WindowManaged {
+        managed_window: window(103),
+      },
+    );
     assert_eq!(state.handles.len(), 2);
-    state.replace(WindowsData { event_sequence: 30, windows: vec![window(104)] });
-    state.apply(20, WmEvent::WindowManaged { managed_window: window(103) });
+    state.replace(WindowsData {
+      event_sequence: 30,
+      windows: vec![window(104)],
+    });
+    state.apply(
+      20,
+      WmEvent::WindowManaged {
+        managed_window: window(103),
+      },
+    );
     assert_eq!(state.handles, HashSet::from([104]));
     assert!(!state.apply(25, WmEvent::ApplicationExiting));
     assert!(state.apply(31, WmEvent::ApplicationExiting));

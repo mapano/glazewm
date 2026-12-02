@@ -528,10 +528,15 @@ impl NativeWindow {
     }
     // Already-uncloaked windows need no application view. Preserve errors
     // and COM retry when the read fails or a cloak still needs clearing.
-    apply_cloak(cloaked, || self.is_cloaked(), || self.set_cloaked_via_com(cloaked))
+    apply_cloak(
+      cloaked,
+      || self.is_cloaked(),
+      || self.set_cloaked_via_com(cloaked),
+    )
   }
 
-  /// Changes application cloak through the retried Windows shell interface.
+  /// Changes application cloak through the retried Windows shell
+  /// interface.
   fn set_cloaked_via_com(&self, cloaked: bool) -> crate::Result<()> {
     COM_INIT.with(|com_init| -> crate::Result<()> {
       com_init.borrow_mut().with_retry(|com| {
@@ -868,7 +873,8 @@ pub(crate) fn visible_windows(
         #[cfg(not(test))]
         let remembered = crate::native_desktop::remembered_window_desktop(
           &crate::NativeWindow::from_handle(window.handle),
-        ).is_some();
+        )
+        .is_some();
         #[cfg(test)]
         let remembered = false;
 
@@ -951,29 +957,52 @@ mod cloak_tests {
 
   #[test]
   fn uncloaked_window_does_not_require_a_com_view() {
-    assert!(apply_cloak(false, || Ok(false), || panic!("COM must not be called")).is_ok());
+    assert!(apply_cloak(
+      false,
+      || Ok(false),
+      || panic!("COM must not be called")
+    )
+    .is_ok());
   }
 
   #[test]
   fn actual_cloak_is_cleared() {
     let called = std::cell::Cell::new(false);
-    apply_cloak(false, || Ok(true), || { called.set(true); Ok(()) }).unwrap();
+    apply_cloak(
+      false,
+      || Ok(true),
+      || {
+        called.set(true);
+        Ok(())
+      },
+    )
+    .unwrap();
     assert!(called.get());
   }
 
   #[test]
   fn failed_read_still_attempts_the_setter() {
     let called = std::cell::Cell::new(false);
-    apply_cloak(false, || Err(crate::Error::Platform("read failed".into())),
-      || { called.set(true); Ok(()) }).unwrap();
+    apply_cloak(
+      false,
+      || Err(crate::Error::Platform("read failed".into())),
+      || {
+        called.set(true);
+        Ok(())
+      },
+    )
+    .unwrap();
     assert!(called.get());
   }
 
   #[test]
   fn missing_view_and_closed_window_errors_are_preserved() {
     for error in ["view not found", "window closed"] {
-      let result = apply_cloak(false, || Ok(true),
-        || Err(crate::Error::Platform(error.into())));
+      let result = apply_cloak(
+        false,
+        || Ok(true),
+        || Err(crate::Error::Platform(error.into())),
+      );
       assert!(result.unwrap_err().to_string().contains(error));
     }
   }
@@ -981,7 +1010,15 @@ mod cloak_tests {
   #[test]
   fn setting_a_cloak_never_skips_the_setter() {
     let called = std::cell::Cell::new(false);
-    apply_cloak(true, || panic!("no read required"), || { called.set(true); Ok(()) }).unwrap();
+    apply_cloak(
+      true,
+      || panic!("no read required"),
+      || {
+        called.set(true);
+        Ok(())
+      },
+    )
+    .unwrap();
     assert!(called.get());
   }
 }

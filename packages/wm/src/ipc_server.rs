@@ -8,10 +8,18 @@ use tokio::{
   sync::{broadcast, mpsc},
   task,
 };
-use tokio_tungstenite::{accept_hdr_async, tungstenite::{Message,
-  handshake::server::{Request, Response, ErrorResponse},
-  http::{header::{HOST, ORIGIN}, uri::Authority, StatusCode},
-}};
+use tokio_tungstenite::{
+  accept_hdr_async,
+  tungstenite::{
+    handshake::server::{ErrorResponse, Request, Response},
+    http::{
+      header::{HOST, ORIGIN},
+      uri::Authority,
+      StatusCode,
+    },
+    Message,
+  },
+};
 use tracing::{info, warn};
 use uuid::Uuid;
 use wm_common::{
@@ -91,11 +99,14 @@ impl IpcServer {
     info!("Incoming IPC connection from: {}.", addr);
 
     let port = stream.local_addr()?.port();
-    let ws_stream = accept_hdr_async(stream, move |request: &Request, response: Response| {
-      validate_handshake(request, response, port)
-    })
-      .await
-      .context("Error during websocket handshake.")?;
+    let ws_stream = accept_hdr_async(
+      stream,
+      move |request: &Request, response: Response| {
+        validate_handshake(request, response, port)
+      },
+    )
+    .await
+    .context("Error during websocket handshake.")?;
 
     let (mut outgoing, mut incoming) = ws_stream.split();
     let (response_tx, mut response_rx) = mpsc::unbounded_channel();
@@ -178,8 +189,15 @@ impl IpcServer {
 
     // Flush committed events before capturing windows so the watermark
     // includes every state change already represented by the snapshot.
-    if matches!(&app_command, Ok(AppCommand::Query { command: QueryCommand::Windows })) {
-      while let Ok(event) = wm.event_rx.try_recv() { self.process_event(event)?; }
+    if matches!(
+      &app_command,
+      Ok(AppCommand::Query {
+        command: QueryCommand::Windows
+      })
+    ) {
+      while let Ok(event) = wm.event_rx.try_recv() {
+        self.process_event(event)?;
+      }
     }
 
     let response_data =
@@ -234,18 +252,24 @@ impl IpcServer {
         }
         QueryCommand::GameDesktop => {
           #[cfg(target_os = "windows")]
-          { ClientResponseData::Layout(serde_json::json!({"gameDesktop": {
-            "enabled": config.value.general.game_desktop.enabled,
-            "name": config.value.general.game_desktop.name,
-            "suspended": wm.state.game_desktop.suspended,
-            "onGamesDesktop": wm.state.game_desktop.on_games,
-            "desktopId": wm.state.game_desktop.games.map(Uuid::from_u128),
-            "returnDesktopId": wm.state.game_desktop.home.map(Uuid::from_u128),
-            "windows": wm.state.game_desktop.windows.keys().map(|id| id.0).collect::<Vec<_>>(),
-            "error": wm.state.game_desktop.error,
-          }})) }
+          {
+            ClientResponseData::Layout(serde_json::json!({"gameDesktop": {
+              "enabled": config.value.general.game_desktop.enabled,
+              "name": config.value.general.game_desktop.name,
+              "suspended": wm.state.game_desktop.suspended,
+              "onGamesDesktop": wm.state.game_desktop.on_games,
+              "desktopId": wm.state.game_desktop.games.map(Uuid::from_u128),
+              "returnDesktopId": wm.state.game_desktop.home.map(Uuid::from_u128),
+              "windows": wm.state.game_desktop.windows.keys().map(|id| id.0).collect::<Vec<_>>(),
+              "error": wm.state.game_desktop.error,
+            }}))
+          }
           #[cfg(not(target_os = "windows"))]
-          { ClientResponseData::Layout(serde_json::json!({"gameDesktop": {"enabled": false}})) }
+          {
+            ClientResponseData::Layout(
+              serde_json::json!({"gameDesktop": {"enabled": false}}),
+            )
+          }
         }
         QueryCommand::LayoutHistory => ClientResponseData::Layout(
           serde_json::json!({"layoutHistory":wm.state.layout_memory.history}),
@@ -342,8 +366,14 @@ impl IpcServer {
         let unsubscribe_rx = self.unsubscribe_tx.subscribe();
         let disconnection_rx = disconnection_tx.subscribe();
 
-        task::spawn(forward_subscription(subscription_id, events, response_tx,
-          event_rx, unsubscribe_rx, disconnection_rx));
+        task::spawn(forward_subscription(
+          subscription_id,
+          events,
+          response_tx,
+          event_rx,
+          unsubscribe_rx,
+          disconnection_rx,
+        ));
 
         ClientResponseData::EventSubscribe(EventSubscribeData {
           subscription_id,
@@ -450,19 +480,29 @@ impl IpcServer {
 }
 
 /// Browser-originated WebSockets must never enter the native command API.
-/// Native clients (CLI, watcher, YASB) send no Origin header. Validate Host
-/// as well so a rebinding hostname cannot address the loopback listener.
-fn validate_handshake(request: &Request, response: Response, port: u16)
-  -> Result<Response, ErrorResponse>
-{
-  let local_host = request.headers().get(HOST).and_then(|value| value.to_str().ok())
+/// Native clients (CLI, watcher, YASB) send no Origin header. Validate
+/// Host as well so a rebinding hostname cannot address the loopback
+/// listener.
+fn validate_handshake(
+  request: &Request,
+  response: Response,
+  port: u16,
+) -> Result<Response, ErrorResponse> {
+  let local_host = request
+    .headers()
+    .get(HOST)
+    .and_then(|value| value.to_str().ok())
     .and_then(|value| value.parse::<Authority>().ok())
     .is_some_and(|authority| {
-      matches!(authority.host().to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]")
-        && authority.port_u16() == Some(port)
+      matches!(
+        authority.host().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+      ) && authority.port_u16() == Some(port)
     });
   if request.headers().contains_key(ORIGIN) || !local_host {
-    let mut denied = ErrorResponse::new(Some("IPC accepts native loopback clients without Origin only.".into()));
+    let mut denied = ErrorResponse::new(Some(
+      "IPC accepts native loopback clients without Origin only.".into(),
+    ));
     *denied.status_mut() = StatusCode::FORBIDDEN;
     return Err(denied);
   }
@@ -505,7 +545,9 @@ async fn forward_subscription(
         }
       }
     };
-    if let Err(error) = message.and_then(|message| response_tx.send(message).map_err(Into::into)) {
+    if let Err(error) = message
+      .and_then(|message| response_tx.send(message).map_err(Into::into))
+    {
       tracing::debug!(%error, "Event subscription ended");
       break;
     }
@@ -523,8 +565,11 @@ mod connection_tests {
   use super::*;
 
   #[tokio::test]
-  async fn handshake_rejects_every_origin_and_non_loopback_host_before_commands() {
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
+  async fn handshake_rejects_every_origin_and_non_loopback_host_before_commands(
+  ) {
+    use tokio_tungstenite::tungstenite::{
+      client::IntoClientRequest, http::HeaderValue,
+    };
     for (origin, bad_host, allowed) in [
       (None, false, true),
       (Some("https://untrusted.invalid"), false, false),
@@ -539,19 +584,48 @@ mod connection_tests {
         let (socket, peer) = listener.accept().await.unwrap();
         IpcServer::handle_connection(socket, peer, tx).await
       });
-      let mut request = format!("ws://{address}").into_client_request().unwrap();
-      if let Some(origin) = origin { request.headers_mut().insert(ORIGIN, HeaderValue::from_str(origin).unwrap()); }
-      if bad_host { request.headers_mut().insert(HOST, HeaderValue::from_str(&format!("attacker.invalid:{}", address.port())).unwrap()); }
+      let mut request =
+        format!("ws://{address}").into_client_request().unwrap();
+      if let Some(origin) = origin {
+        request
+          .headers_mut()
+          .insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
+      }
+      if bad_host {
+        request.headers_mut().insert(
+          HOST,
+          HeaderValue::from_str(&format!(
+            "attacker.invalid:{}",
+            address.port()
+          ))
+          .unwrap(),
+        );
+      }
       let result = tokio_tungstenite::connect_async(request).await;
-      assert_eq!(result.is_ok(), allowed, "origin={origin:?}, bad_host={bad_host}");
+      assert_eq!(
+        result.is_ok(),
+        allowed,
+        "origin={origin:?}, bad_host={bad_host}"
+      );
       match result {
-        Ok((mut client, _)) => { client.close(None).await.unwrap(); },
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => assert_eq!(response.status(), StatusCode::FORBIDDEN),
+        Ok((mut client, _)) => {
+          client.close(None).await.unwrap();
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+          assert_eq!(response.status(), StatusCode::FORBIDDEN)
+        }
         Err(error) => panic!("Unexpected handshake error: {error}"),
       }
-      let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), server).await.unwrap().unwrap();
+      let outcome =
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+          .await
+          .unwrap()
+          .unwrap();
       assert_eq!(outcome.is_ok(), allowed);
-      assert!(commands.try_recv().is_err(), "Rejected clients must not enqueue commands");
+      assert!(
+        commands.try_recv().is_err(),
+        "Rejected clients must not enqueue commands"
+      );
     }
   }
 
@@ -562,53 +636,133 @@ mod connection_tests {
     let (_unsub, unsub_rx) = broadcast::channel(16);
     let (disconnect, disconnect_rx) = broadcast::channel(16);
     let (responses, mut messages) = mpsc::unbounded_channel();
-    for sequence in 1..=32 { events.send((sequence, SubscribableEvent::ApplicationExiting, WmEvent::ApplicationExiting)).unwrap(); }
-    let forwarding = tokio::spawn(forward_subscription(id, vec![SubscribableEvent::All], responses, receiver, unsub_rx, disconnect_rx));
-    let gap = tokio::time::timeout(std::time::Duration::from_secs(1), messages.recv()).await.unwrap().unwrap();
-    let ServerMessage::EventSubscription(gap) = serde_json::from_str(gap.to_text().unwrap()).unwrap() else { panic!("Missing gap notification") };
+    for sequence in 1..=32 {
+      events
+        .send((
+          sequence,
+          SubscribableEvent::ApplicationExiting,
+          WmEvent::ApplicationExiting,
+        ))
+        .unwrap();
+    }
+    let forwarding = tokio::spawn(forward_subscription(
+      id,
+      vec![SubscribableEvent::All],
+      responses,
+      receiver,
+      unsub_rx,
+      disconnect_rx,
+    ));
+    let gap = tokio::time::timeout(
+      std::time::Duration::from_secs(1),
+      messages.recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ServerMessage::EventSubscription(gap) =
+      serde_json::from_str(gap.to_text().unwrap()).unwrap()
+    else {
+      panic!("Missing gap notification")
+    };
     assert!(!gap.success);
     assert!(gap.data.is_none());
     assert!(gap.error.unwrap().contains("lagged"));
     for expected in 17..=32 {
-      let message = tokio::time::timeout(std::time::Duration::from_secs(1), messages.recv()).await.unwrap().unwrap();
-      let ServerMessage::EventSubscription(event) = serde_json::from_str(message.to_text().unwrap()).unwrap() else { panic!("Missing event") };
+      let message = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        messages.recv(),
+      )
+      .await
+      .unwrap()
+      .unwrap();
+      let ServerMessage::EventSubscription(event) =
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+      else {
+        panic!("Missing event")
+      };
       assert!(event.success);
       assert_eq!(event.sequence, expected);
     }
-    events.send((33, SubscribableEvent::ApplicationExiting, WmEvent::ApplicationExiting)).unwrap();
-    let message = tokio::time::timeout(std::time::Duration::from_secs(1), messages.recv()).await.unwrap().unwrap();
-    let ServerMessage::EventSubscription(event) = serde_json::from_str(message.to_text().unwrap()).unwrap() else { panic!("Missing final event") };
+    events
+      .send((
+        33,
+        SubscribableEvent::ApplicationExiting,
+        WmEvent::ApplicationExiting,
+      ))
+      .unwrap();
+    let message = tokio::time::timeout(
+      std::time::Duration::from_secs(1),
+      messages.recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ServerMessage::EventSubscription(event) =
+      serde_json::from_str(message.to_text().unwrap()).unwrap()
+    else {
+      panic!("Missing final event")
+    };
     assert_eq!(event.sequence, 33);
     disconnect.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(1), forwarding).await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), forwarding)
+      .await
+      .unwrap()
+      .unwrap();
   }
 
   #[tokio::test]
   async fn window_snapshot_watermark_includes_queued_committed_events() {
-    let (mut state, mut config, _, _, _, _) = crate::layout_integration_tests::fixture();
+    let (mut state, mut config, _, _, _, _) =
+      crate::layout_integration_tests::fixture();
     state.test_finish_initialization();
     let mut wm = crate::layout_integration_tests::manager(state);
-    wm.state.emit_event(WmEvent::PauseChanged { is_paused: false });
+    wm.state
+      .emit_event(WmEvent::PauseChanged { is_paused: false });
     let task = tokio::spawn(std::future::pending::<()>());
     let (event_tx, event_rx) = broadcast::channel(16);
     let (unsubscribe_tx, unsubscribe_rx) = broadcast::channel(16);
     let (_, message_rx) = mpsc::unbounded_channel();
-    let mut server = IpcServer { abort_handle: task.abort_handle(), message_rx,
-      _event_rx: event_rx, event_tx, event_sequence: 0,
-      _unsubscribe_rx: unsubscribe_rx, unsubscribe_tx };
+    let mut server = IpcServer {
+      abort_handle: task.abort_handle(),
+      message_rx,
+      _event_rx: event_rx,
+      event_tx,
+      event_sequence: 0,
+      _unsubscribe_rx: unsubscribe_rx,
+      unsubscribe_tx,
+    };
     let (response_tx, mut response_rx) = mpsc::unbounded_channel();
     let (disconnect, _) = broadcast::channel(16);
-    server.process_message("query windows".into(), &response_tx, &disconnect, &mut wm, &mut config).unwrap();
+    server
+      .process_message(
+        "query windows".into(),
+        &response_tx,
+        &disconnect,
+        &mut wm,
+        &mut config,
+      )
+      .unwrap();
     let message = response_rx.recv().await.unwrap();
-    let ServerMessage::ClientResponse(response) = serde_json::from_str(message.to_text().unwrap()).unwrap() else { panic!("Missing snapshot") };
-    let Some(ClientResponseData::Windows(snapshot)) = response.data else { panic!("Missing windows") };
+    let ServerMessage::ClientResponse(response) =
+      serde_json::from_str(message.to_text().unwrap()).unwrap()
+    else {
+      panic!("Missing snapshot")
+    };
+    let Some(ClientResponseData::Windows(snapshot)) = response.data else {
+      panic!("Missing windows")
+    };
     assert_eq!(snapshot.event_sequence, 1);
     assert_eq!(snapshot.windows.len(), 2);
     assert!(wm.event_rx.try_recv().is_err());
   }
 
   /// Exercises the real socket handler with a fake WM responder.
-  async fn disconnect(request: &str, reply: bool, graceful: bool) -> anyhow::Result<()> {
+  async fn disconnect(
+    request: &str,
+    reply: bool,
+    graceful: bool,
+  ) -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -616,7 +770,8 @@ mod connection_tests {
       let (socket, peer) = listener.accept().await?;
       IpcServer::handle_connection(socket, peer, tx).await
     });
-    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}")).await?;
+    let (mut client, _) =
+      tokio_tungstenite::connect_async(format!("ws://{address}")).await?;
     client.send(Message::Text(request.into())).await?;
     let (_, responses, _) = rx.recv().await.context("Missing request")?;
     if reply {
@@ -627,7 +782,8 @@ mod connection_tests {
       client.close(None).await?;
     }
     drop(client);
-    tokio::time::timeout(std::time::Duration::from_secs(2), server).await???;
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+      .await???;
     Ok(())
   }
 

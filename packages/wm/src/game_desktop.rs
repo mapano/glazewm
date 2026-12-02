@@ -88,8 +88,12 @@ impl GameDesktopState {
     let was_on_games = self.on_games;
     self.on_games = self.games == Some(current);
     self.suspended = self.home != Some(current);
-    if !was_on_games && self.on_games { self.request_activation(); }
-    if was_suspended && !self.suspended { self.needs_reconcile = true; }
+    if !was_on_games && self.on_games {
+      self.request_activation();
+    }
+    if was_suspended && !self.suspended {
+      self.needs_reconcile = true;
+    }
   }
 
   /// Creates the shared desktop lazily, recovering if it was closed
@@ -190,7 +194,9 @@ fn activate_game(state: &mut WmState) -> anyhow::Result<()> {
     return Ok(());
   }
   if now > activation.deadline || activation.attempts >= 5 {
-    anyhow::bail!("Game activation did not confirm within its retry budget.");
+    anyhow::bail!(
+      "Game activation did not confirm within its retry budget."
+    );
   }
   activation.attempts += 1;
   activation.next_attempt = now
@@ -267,12 +273,23 @@ fn is_game(
     .contains(&class)
 }
 
-fn matches_game_application(process: &str, config: &GameDesktopConfig) -> bool {
+fn matches_game_application(
+  process: &str,
+  config: &GameDesktopConfig,
+) -> bool {
   fn name(value: &str) -> String {
-    value.trim().to_ascii_lowercase().trim_end_matches(".exe").to_owned()
+    value
+      .trim()
+      .to_ascii_lowercase()
+      .trim_end_matches(".exe")
+      .to_owned()
   }
   let process = name(process);
-  !process.is_empty() && config.game_processes.iter().any(|entry| name(entry) == process)
+  !process.is_empty()
+    && config
+      .game_processes
+      .iter()
+      .any(|entry| name(entry) == process)
 }
 
 /// Identifies real monitor-covering fullscreen, including borderless
@@ -344,7 +361,8 @@ pub fn route_window(
     // Display-mode switches and closing shell windows can briefly make a
     // monitor/frame unavailable. Retry observation later without blocking
     // restoration of a different, already-isolated game.
-    if !already_on_games && !is_fullscreen(window, state).unwrap_or(false) {
+    if !already_on_games && !is_fullscreen(window, state).unwrap_or(false)
+    {
       return Ok(false);
     }
     let process = window.process_name()?;
@@ -352,7 +370,8 @@ pub fn route_window(
     let path =
       wm_platform::window_executable_path(window).unwrap_or_default();
     if !matches_game_application(&process, settings)
-      && !is_game(&process, &class, &path, &settings.game_directories) {
+      && !is_game(&process, &class, &path, &settings.game_directories)
+    {
       return Ok(false);
     }
     let destination = state.game_desktop.destination(settings)?;
@@ -379,7 +398,9 @@ pub fn route_window(
     }
     state.game_desktop.refresh(settings)?;
     if foreground
-      || (already_on_games && state.game_desktop.on_games && state.game_desktop.activation.is_none())
+      || (already_on_games
+        && state.game_desktop.on_games
+        && state.game_desktop.activation.is_none())
     {
       state.game_desktop.request_activation();
     }
@@ -391,8 +412,9 @@ pub fn route_window(
   }
 }
 
-/// Explicit workspace assignments also establish ownership of the work desktop.
-/// Moving through the shell never selects a desktop or applies work geometry.
+/// Explicit workspace assignments also establish ownership of the work
+/// desktop. Moving through the shell never selects a desktop or applies
+/// work geometry.
 pub fn route_assigned_work_window(
   window: &NativeWindow,
   state: &mut WmState,
@@ -408,18 +430,27 @@ pub fn route_assigned_work_window(
   if owner.is_none() || owner != state.game_desktop.games {
     return Ok(false);
   }
-  // Keep shell helpers, game-owned popups and non-activatable surfaces out.
+  // Keep shell helpers, game-owned popups and non-activatable surfaces
+  // out.
   if window.has_window_style(wm_platform::WS_CHILD)
-    || window.has_window_style_ex(wm_platform::WS_EX_NOACTIVATE | wm_platform::WS_EX_TOOLWINDOW)
-    || (window.has_owner_window() && !window.has_window_style(wm_platform::WS_CAPTION))
+    || window.has_window_style_ex(
+      wm_platform::WS_EX_NOACTIVATE | wm_platform::WS_EX_TOOLWINDOW,
+    )
+    || (window.has_owner_window()
+      && !window.has_window_style(wm_platform::WS_CAPTION))
   {
     return Ok(false);
   }
-  let properties = crate::models::NativeWindowProperties::try_from(window)?;
+  let properties =
+    crate::models::NativeWindowProperties::try_from(window)?;
   // A failed path read cannot prove that this is a work application.
   let path = wm_platform::window_executable_path(window)?;
   let Some((home, workspace)) = assigned_work_destination(
-    &properties, &path, owner, &state.game_desktop, config,
+    &properties,
+    &path,
+    owner,
+    &state.game_desktop,
+    config,
   ) else {
     return Ok(false);
   };
@@ -442,15 +473,26 @@ fn assigned_work_destination(
   let settings = &config.value.general.game_desktop;
   let home = desktop.home?;
   let games = desktop.games?;
-  if !settings.enabled || home == games || owner != Some(games)
+  if !settings.enabled
+    || home == games
+    || owner != Some(games)
     || config.ignores_on_manage(properties)
     || matches_game_application(&properties.process_name, settings)
-    || is_game(&properties.process_name, &properties.class_name, path, &settings.game_directories)
+    || is_game(
+      &properties.process_name,
+      &properties.class_name,
+      path,
+      &settings.game_directories,
+    )
   {
     return None;
   }
   let workspace = config.initial_workspace_name_for_window(properties)?;
-  config.value.workspaces.iter().any(|entry| entry.name == workspace)
+  config
+    .value
+    .workspaces
+    .iter()
+    .any(|entry| entry.name == workspace)
     .then_some((home, workspace))
 }
 
@@ -458,7 +500,8 @@ fn complete_work_return(
   desktop: &mut GameDesktopState,
   move_window: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-  // Only confirmed moves may schedule adoption by the normal manage/rule path.
+  // Only confirmed moves may schedule adoption by the normal manage/rule
+  // path.
   move_window()?;
   desktop.needs_reconcile = true;
   Ok(())
@@ -505,7 +548,11 @@ pub fn suppress_event(
           Err(error) => state.game_desktop.report(&error),
           _ => {}
         }
-        if matches!(event, wm_platform::WindowEvent::Shown { .. } | wm_platform::WindowEvent::Focused { .. }) {
+        if matches!(
+          event,
+          wm_platform::WindowEvent::Shown { .. }
+            | wm_platform::WindowEvent::Focused { .. }
+        ) {
           match route_assigned_work_window(window, state, config) {
             Ok(true) => return true,
             Err(error) => state.game_desktop.report(&error),
@@ -516,10 +563,14 @@ pub fn suppress_event(
       if state.game_desktop.windows.contains_key(&window.id()) {
         return true;
       }
-      if state.game_desktop.home.is_some_and(|home| wm_platform::window_native_desktop(window)
-        .is_ok_and(|owner| owner != home)) {
+      if state.game_desktop.home.is_some_and(|home| {
+        wm_platform::window_native_desktop(window)
+          .is_ok_and(|owner| owner != home)
+      }) {
         if let Some(managed) = state.window_from_native(window) {
-          if let Err(error) = crate::commands::window::unmanage_window(managed, state) {
+          if let Err(error) =
+            crate::commands::window::unmanage_window(managed, state)
+          {
             state.game_desktop.report(&error);
           }
         }
@@ -555,7 +606,9 @@ pub fn poll(
         Err(error) => state.game_desktop.report(&error),
         _ => {}
       }
-      if let Err(error) = route_assigned_work_window(&window, state, config) {
+      if let Err(error) =
+        route_assigned_work_window(&window, state, config)
+      {
         state.game_desktop.report(&error);
       }
     }
@@ -646,25 +699,41 @@ pub fn cleanup(
 
 /// Only a standalone named-workspace focus may leave Games. In particular,
 /// move-and-focus bindings must never act on a work window while gaming.
-pub fn workspace_return_target(commands: &[wm_common::InvokeCommand]) -> Option<&str> {
+pub fn workspace_return_target(
+  commands: &[wm_common::InvokeCommand],
+) -> Option<&str> {
   match commands {
     [wm_common::InvokeCommand::Focus(args)] => args.workspace.as_deref(),
     _ => None,
   }
 }
 
-/// Returns to Work without toggling the games desktop or activating a game.
-/// The caller selects the workspace before the next native layout sync.
-pub fn return_to_work(state: &mut WmState, config: &UserConfig) -> anyhow::Result<()> {
-  anyhow::ensure!(state.game_desktop.on_games, "Not on the games desktop.");
-  let home = state.game_desktop.home.ok_or_else(|| anyhow::anyhow!("No working Windows desktop is configured."))?;
+/// Returns to Work without toggling the games desktop or activating a
+/// game. The caller selects the workspace before the next native layout
+/// sync.
+pub fn return_to_work(
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  anyhow::ensure!(
+    state.game_desktop.on_games,
+    "Not on the games desktop."
+  );
+  let home = state.game_desktop.home.ok_or_else(|| {
+    anyhow::anyhow!("No working Windows desktop is configured.")
+  })?;
   state.workspace_animation = None;
   state.drop_preview = None;
   #[cfg(not(test))]
   {
     wm_platform::switch_native_desktop(home)?;
-    state.game_desktop.refresh(&config.value.general.game_desktop)?;
-    anyhow::ensure!(!state.game_desktop.suspended, "Windows has not confirmed the return to Work.");
+    state
+      .game_desktop
+      .refresh(&config.value.general.game_desktop)?;
+    anyhow::ensure!(
+      !state.game_desktop.suspended,
+      "Windows has not confirmed the return to Work."
+    );
     sync_desktop_commands(state, config)?;
   }
   #[cfg(test)]
@@ -673,12 +742,15 @@ pub fn return_to_work(state: &mut WmState, config: &UserConfig) -> anyhow::Resul
     state.game_desktop.observe_desktop(home);
   }
   state.game_desktop.activation = None;
-  state.pending_sync.queue_container_to_redraw(state.root_container.clone());
+  state
+    .pending_sync
+    .queue_container_to_redraw(state.root_container.clone());
   state.pending_sync.queue_focus_change();
   Ok(())
 }
 
-/// One global command works in either direction without changing Glaze workspaces.
+/// One global command works in either direction without changing Glaze
+/// workspaces.
 pub fn toggle(
   state: &mut WmState,
   config: &UserConfig,
@@ -719,8 +791,13 @@ mod tests {
   use super::*;
   use crate::traits::CommonGetters;
 
-  fn assigned_application_fixture() -> (GameDesktopState, UserConfig, crate::models::NativeWindowProperties) {
-    let (_, config, _, _, window, _) = crate::layout_integration_tests::fixture();
+  fn assigned_application_fixture() -> (
+    GameDesktopState,
+    UserConfig,
+    crate::models::NativeWindowProperties,
+  ) {
+    let (_, config, _, _, window, _) =
+      crate::layout_integration_tests::fixture();
     let mut value = config.value.clone();
     value.general.game_desktop.enabled = true;
     value.window_rules = serde_yaml::from_str(
@@ -737,49 +814,119 @@ mod tests {
   }
 
   #[test]
-  fn assigned_app_launched_on_games_returns_home_without_switching_or_activation() {
+  fn assigned_app_launched_on_games_returns_home_without_switching_or_activation(
+  ) {
     let (mut desktop, config, properties) = assigned_application_fixture();
     desktop.needs_reconcile = false;
-    assert_eq!(assigned_work_destination(&properties, "C:\\Apps\\ChatGPT.exe", Some(2), &desktop, &config), Some((1, "2".into())));
+    assert_eq!(
+      assigned_work_destination(
+        &properties,
+        "C:\\Apps\\ChatGPT.exe",
+        Some(2),
+        &desktop,
+        &config
+      ),
+      Some((1, "2".into()))
+    );
     let mut moves = 0;
-    complete_work_return(&mut desktop, || { moves += 1; Ok(()) }).unwrap();
+    complete_work_return(&mut desktop, || {
+      moves += 1;
+      Ok(())
+    })
+    .unwrap();
     assert_eq!(moves, 1);
     assert!(desktop.needs_reconcile);
     assert!(desktop.on_games && desktop.suspended);
     assert!(desktop.activation.is_none());
     // The same orphan can be recovered after returning to Work/restarting.
     desktop.observe_desktop(1);
-    assert_eq!(assigned_work_destination(&properties, "C:\\Apps\\ChatGPT.exe", Some(2), &desktop, &config), Some((1, "2".into())));
+    assert_eq!(
+      assigned_work_destination(
+        &properties,
+        "C:\\Apps\\ChatGPT.exe",
+        Some(2),
+        &desktop,
+        &config
+      ),
+      Some((1, "2".into()))
+    );
   }
 
   #[test]
-  fn work_return_does_not_adopt_other_desktops_games_ignored_or_unassigned_apps() {
+  fn work_return_does_not_adopt_other_desktops_games_ignored_or_unassigned_apps(
+  ) {
     let (desktop, config, mut properties) = assigned_application_fixture();
     for owner in [None, Some(1), Some(3)] {
-      assert!(assigned_work_destination(&properties, "C:\\Apps\\ChatGPT.exe", owner, &desktop, &config).is_none());
+      assert!(assigned_work_destination(
+        &properties,
+        "C:\\Apps\\ChatGPT.exe",
+        owner,
+        &desktop,
+        &config
+      )
+      .is_none());
     }
-    assert!(assigned_work_destination(&properties, "C:\\Games\\Game.exe", Some(2), &desktop, &config).is_none());
+    assert!(assigned_work_destination(
+      &properties,
+      "C:\\Games\\Game.exe",
+      Some(2),
+      &desktop,
+      &config
+    )
+    .is_none());
     properties.process_name = "Unassigned".into();
-    assert!(assigned_work_destination(&properties, "C:\\Apps\\App.exe", Some(2), &desktop, &config).is_none());
+    assert!(assigned_work_destination(
+      &properties,
+      "C:\\Apps\\App.exe",
+      Some(2),
+      &desktop,
+      &config
+    )
+    .is_none());
     properties.process_name = "ChatGPT".into();
     let mut value = config.value.clone();
     value.general.game_desktop.game_processes = vec!["ChatGPT".into()];
-    assert!(assigned_work_destination(&properties, "C:\\Apps\\ChatGPT.exe", Some(2), &desktop, &UserConfig::for_tests(value)).is_none());
+    assert!(assigned_work_destination(
+      &properties,
+      "C:\\Apps\\ChatGPT.exe",
+      Some(2),
+      &desktop,
+      &UserConfig::for_tests(value)
+    )
+    .is_none());
     let mut value = config.value.clone();
     value.window_rules.extend(serde_yaml::from_str::<Vec<wm_common::WindowRuleConfig>>(
       "- commands: ['ignore']\n  match:\n    - window_process: {equals: ChatGPT}\n",
     ).unwrap());
-    assert!(assigned_work_destination(&properties, "C:\\Apps\\ChatGPT.exe", Some(2), &desktop, &UserConfig::for_tests(value)).is_none());
+    assert!(assigned_work_destination(
+      &properties,
+      "C:\\Apps\\ChatGPT.exe",
+      Some(2),
+      &desktop,
+      &UserConfig::for_tests(value)
+    )
+    .is_none());
     let mut value = config.value.clone();
     value.workspaces.clear();
-    assert!(assigned_work_destination(&properties, "C:\\Apps\\ChatGPT.exe", Some(2), &desktop, &UserConfig::for_tests(value)).is_none());
+    assert!(assigned_work_destination(
+      &properties,
+      "C:\\Apps\\ChatGPT.exe",
+      Some(2),
+      &desktop,
+      &UserConfig::for_tests(value)
+    )
+    .is_none());
   }
 
   #[test]
-  fn failed_native_move_does_not_schedule_adoption_or_change_desktop_state() {
+  fn failed_native_move_does_not_schedule_adoption_or_change_desktop_state(
+  ) {
     let (mut desktop, _, _) = assigned_application_fixture();
     desktop.needs_reconcile = false;
-    assert!(complete_work_return(&mut desktop, || anyhow::bail!("Shell rejected the move")).is_err());
+    assert!(complete_work_return(&mut desktop, || anyhow::bail!(
+      "Shell rejected the move"
+    ))
+    .is_err());
     assert!(!desktop.needs_reconcile);
     assert!(desktop.on_games && desktop.suspended);
     assert_eq!(desktop.home, Some(1));
@@ -787,27 +934,46 @@ mod tests {
   }
 
   #[test]
-  fn games_workspace_shortcut_returns_to_work_and_selects_requested_workspace() {
-    let (mut state, mut config, _, _, _, _) = crate::layout_integration_tests::fixture();
+  fn games_workspace_shortcut_returns_to_work_and_selects_requested_workspace(
+  ) {
+    let (mut state, mut config, _, _, _, _) =
+      crate::layout_integration_tests::fixture();
     config.value.general.game_desktop.enabled = true;
     config.value.keybindings = serde_yaml::from_str(
       "- commands: ['focus --workspace 2']\n  bindings: ['lalt+2']\n",
-    ).unwrap();
+    )
+    .unwrap();
     state.game_desktop.home = Some(1);
     state.game_desktop.games = Some(2);
     state.game_desktop.observe_desktop(2);
     let mut wm = crate::layout_integration_tests::manager(state);
     let binding = config.value.keybindings[0].bindings[0].clone();
-    wm.process_event(wm_platform::PlatformEvent::Keybinding(wm_platform::KeybindingEvent(binding)), &mut config).unwrap();
+    wm.process_event(
+      wm_platform::PlatformEvent::Keybinding(
+        wm_platform::KeybindingEvent(binding),
+      ),
+      &mut config,
+    )
+    .unwrap();
     assert!(!wm.state.game_desktop.suspended);
     assert!(!wm.state.game_desktop.on_games);
-    assert_eq!(wm.state.focused_container().unwrap().workspace().unwrap().config().name, "2");
+    assert_eq!(
+      wm.state
+        .focused_container()
+        .unwrap()
+        .workspace()
+        .unwrap()
+        .config()
+        .name,
+      "2"
+    );
     assert_eq!(wm.state.game_desktop.home, Some(1));
   }
 
   #[test]
   fn returning_to_same_workspace_does_not_toggle_to_recent_workspace() {
-    let (mut state, mut config, one, _, _, _) = crate::layout_integration_tests::fixture();
+    let (mut state, mut config, one, _, _, _) =
+      crate::layout_integration_tests::fixture();
     config.value.general.game_desktop.enabled = true;
     config.value.general.toggle_workspace_on_refocus = true;
     crate::commands::container::set_focused_descendant(&one.into(), None);
@@ -817,29 +983,49 @@ mod tests {
     state.game_desktop.observe_desktop(2);
     let mut wm = crate::layout_integration_tests::manager(state);
     let command = serde_yaml::from_str("'focus --workspace 1'").unwrap();
-    wm.process_commands(&vec![command], None, &mut config).unwrap();
-    assert_eq!(wm.state.focused_container().unwrap().workspace().unwrap().config().name, "1");
+    wm.process_commands(&vec![command], None, &mut config)
+      .unwrap();
+    assert_eq!(
+      wm.state
+        .focused_container()
+        .unwrap()
+        .workspace()
+        .unwrap()
+        .config()
+        .name,
+      "1"
+    );
     assert!(!wm.state.game_desktop.suspended);
   }
 
   #[test]
-  fn unsafe_or_invalid_games_commands_do_not_switch_desktops_or_change_layout() {
-    let (mut state, mut config, _, _, _, _) = crate::layout_integration_tests::fixture();
+  fn unsafe_or_invalid_games_commands_do_not_switch_desktops_or_change_layout(
+  ) {
+    let (mut state, mut config, _, _, _, _) =
+      crate::layout_integration_tests::fixture();
     config.value.general.game_desktop.enabled = true;
     state.game_desktop.home = Some(1);
     state.game_desktop.games = Some(2);
     state.game_desktop.observe_desktop(2);
     let mut wm = crate::layout_integration_tests::manager(state);
     let before = crate::layout_memory::LayoutSnapshot::capture(&wm.state);
-    for yaml in ["['move --workspace 2', 'focus --workspace 2']", "['focus --direction left']", "['focus --workspace missing']"] {
+    for yaml in [
+      "['move --workspace 2', 'focus --workspace 2']",
+      "['focus --direction left']",
+      "['focus --workspace missing']",
+    ] {
       let commands = serde_yaml::from_str(yaml).unwrap();
       assert!(wm.process_commands(&commands, None, &mut config).is_err());
       assert!(wm.state.game_desktop.on_games);
       assert!(wm.state.game_desktop.suspended);
-      assert_eq!(crate::layout_memory::LayoutSnapshot::capture(&wm.state), before);
+      assert_eq!(
+        crate::layout_memory::LayoutSnapshot::capture(&wm.state),
+        before
+      );
     }
     wm.state.game_desktop.observe_desktop(3);
-    let commands = serde_yaml::from_str("['focus --workspace 2']").unwrap();
+    let commands =
+      serde_yaml::from_str("['focus --workspace 2']").unwrap();
     assert!(wm.process_commands(&commands, None, &mut config).is_err());
     assert!(wm.state.game_desktop.suspended);
   }
@@ -919,12 +1105,16 @@ mod tests {
   fn manual_game_assignment_matches_only_the_selected_application() {
     let config: GameDesktopConfig = serde_yaml::from_str(
       "game_processes:\n  - 'Unusual Game.EXE'\n  - 'brave'\n",
-    ).unwrap();
+    )
+    .unwrap();
     assert!(matches_game_application("unusual game", &config));
     assert!(matches_game_application("BRAVE.exe", &config));
     assert!(!matches_game_application("Unusual Game Launcher", &config));
     assert!(!matches_game_application("", &config));
-    assert!(!matches_game_application("brave", &GameDesktopConfig::default()));
+    assert!(!matches_game_application(
+      "brave",
+      &GameDesktopConfig::default()
+    ));
   }
 
   #[test]

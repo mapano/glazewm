@@ -713,7 +713,10 @@ pub fn restore(
     for node in &layout.children {
       if let Some(child) = rebuild(node, &matches, config, layout.locked)?
       {
-        attach_container_with_saved_size(&child, &workspace.as_container())?;
+        attach_container_with_saved_size(
+          &child,
+          &workspace.as_container(),
+        )?;
       }
     }
     normalize_tiling_sizes(&workspace.as_container());

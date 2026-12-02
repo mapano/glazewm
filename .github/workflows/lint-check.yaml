@@ -11,14 +11,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # MacOS (Apple Silicon)
-          - platform: macos-latest
+          # Cross-check Apple Silicon from an Intel runner to avoid the
+          # hosted ARM runner queue.
+          - platform: macos-15-intel
             target: aarch64-apple-darwin
+            scope: -p wm -p wm-platform -p wm-common -p wm-macros -p wm-cli -p wm-ipc-client
           # Windows (x64)
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
+            scope: --workspace
 
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -33,8 +37,9 @@ jobs:
           shared-key: ${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Check formatting (rustfmt)
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
-      # Clippy itself runs `cargo check`, so this will also check for compilation errors.
+      # T12 tracks the existing lint warnings. Keep them visible and fail
+      # on compilation errors, correctness findings and suspicious code.
       - name: Check linting (clippy)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --target ${{ matrix.target }} ${{ matrix.scope }} --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious

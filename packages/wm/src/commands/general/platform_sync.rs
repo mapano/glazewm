@@ -31,10 +31,15 @@ pub fn platform_sync(
 ) -> anyhow::Result<()> {
   #[cfg(target_os = "windows")]
   {
-    if let Err(error) = state.game_desktop.refresh(&config.value.general.game_desktop) {
+    if let Err(error) = state
+      .game_desktop
+      .refresh(&config.value.general.game_desktop)
+    {
       state.game_desktop.report(&error);
     }
-    if state.game_desktop.suspended { return Ok(()); }
+    if state.game_desktop.suspended {
+      return Ok(());
+    }
   }
   let backed_off = state
     .layout_memory
@@ -86,7 +91,8 @@ pub fn platform_sync(
   }
 }
 
-/// Advances due native work without running commands or model transactions.
+/// Advances due native work without running commands or model
+/// transactions.
 pub fn retry_pending_sync(
   state: &mut WmState,
   config: &UserConfig,
@@ -116,7 +122,11 @@ pub fn retry_pending_sync(
         }
       }
     } else {
-      state.layout_memory.sync_tasks.failures.remove(&(id, operation));
+      state
+        .layout_memory
+        .sync_tasks
+        .failures
+        .remove(&(id, operation));
     }
   }
   let redraw_due = state
@@ -182,20 +192,30 @@ fn platform_sync_native(
   // itself plans changes and never shows/cloaks/reorders work windows.
   #[cfg(target_os = "windows")]
   for (id, reset) in state.pending_sync.reload_resets().clone() {
-    let Some(window) = state.container_by_id(id)
-      .and_then(|container| container.as_window_container().ok()) else {
+    let Some(window) = state
+      .container_by_id(id)
+      .and_then(|container| container.as_window_container().ok())
+    else {
       state.pending_sync.acknowledge_reload_reset(id);
       continue;
     };
     if state.layout_memory.sync_tasks.execute(
-      id, Operation::ReloadReset, format!("{reset:?}"), Instant::now(), || {
+      id,
+      Operation::ReloadReset,
+      format!("{reset:?}"),
+      Instant::now(),
+      || {
         let native = window.native();
         if reset.visibility {
           native.set_cloaked(false)?;
           native.show()?;
         }
-        if reset.taskbar { native.set_taskbar_visibility(true)?; }
-        if reset.border { native.set_border_color(None)?; }
+        if reset.taskbar {
+          native.set_taskbar_visibility(true)?;
+        }
+        if reset.border {
+          native.set_border_color(None)?;
+        }
         Ok(())
       },
     ) {
@@ -1246,7 +1266,7 @@ fn start_workspace_slide_overlays(
 /// frames are evaluated by Windows independently of this event loop.
 #[cfg(target_os = "windows")]
 pub fn advance_workspace_animation(state: &mut WmState) {
-    if state.is_paused || state.game_desktop.suspended {
+  if state.is_paused || state.game_desktop.suspended {
     state.workspace_animation = None;
     return;
   }

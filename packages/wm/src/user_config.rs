@@ -129,9 +129,14 @@ impl UserConfig {
   /// configuration.
   fn validate_value(value: &ParsedConfig) -> anyhow::Result<()> {
     if let Some(id) = &value.general.game_desktop.work_desktop {
-      uuid::Uuid::parse_str(id).context("Invalid game_desktop.work_desktop GUID.")?;
+      uuid::Uuid::parse_str(id)
+        .context("Invalid game_desktop.work_desktop GUID.")?;
     }
-    anyhow::ensure!(!value.general.game_desktop.enabled || !value.general.game_desktop.name.trim().is_empty(), "Game desktop name must not be empty.");
+    anyhow::ensure!(
+      !value.general.game_desktop.enabled
+        || !value.general.game_desktop.name.trim().is_empty(),
+      "Game desktop name must not be empty."
+    );
     let mut names = std::collections::HashSet::new();
     anyhow::ensure!(
       !value.workspaces.is_empty(),

@@ -26,14 +26,26 @@ impl TryFrom<&NativeWindow> for NativeWindowProperties {
       process_identity: native_window.process_identity(),
       title: native_window.title().context("Read window title")?,
       #[cfg(target_os = "windows")]
-      class_name: native_window.class_name().context("Read window class")?,
-      process_name: native_window.process_name().context("Read window process name")?,
+      class_name: native_window
+        .class_name()
+        .context("Read window class")?,
+      process_name: native_window
+        .process_name()
+        .context("Read window process name")?,
       frame: native_window.frame().context("Read window frame")?,
-      is_minimized: native_window.is_minimized().context("Read minimized state")?,
-      is_maximized: native_window.is_maximized().context("Read maximized state")?,
-      is_resizable: native_window.is_resizable().context("Read resizable state")?,
+      is_minimized: native_window
+        .is_minimized()
+        .context("Read minimized state")?,
+      is_maximized: native_window
+        .is_maximized()
+        .context("Read maximized state")?,
+      is_resizable: native_window
+        .is_resizable()
+        .context("Read resizable state")?,
       #[cfg(target_os = "windows")]
-      shadow_borders: native_window.shadow_borders().context("Read window shadow borders")?,
+      shadow_borders: native_window
+        .shadow_borders()
+        .context("Read window shadow borders")?,
     })
   }
 }

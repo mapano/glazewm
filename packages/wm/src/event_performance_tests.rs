@@ -123,7 +123,13 @@ fn unmanaged_movement_storm_preserves_model_without_native_reads() {
   let now = Instant::now();
   CAPTURES.set((0, 0));
   for _ in 0..100_000 {
-    wm.process_observed_event(moved(&native), &mut config, &mut observer, now).unwrap();
+    wm.process_observed_event(
+      moved(&native),
+      &mut config,
+      &mut observer,
+      now,
+    )
+    .unwrap();
   }
   assert_eq!(observer.reads, 0);
   assert_eq!(CAPTURES.get(), (0, 0));

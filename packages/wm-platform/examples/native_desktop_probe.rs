@@ -8,8 +8,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   if let Some(handle) = std::env::args().nth(1) {
     use wm_platform::NativeWindowWindowsExt;
     let window = wm_platform::NativeWindow::from_handle(handle.parse()?);
-    println!("Window {}: {:032x}, valid={}, frame={:?}", handle,
-      wm_platform::window_native_desktop(&window)?, window.is_valid(), window.frame()?);
+    println!(
+      "Window {}: {:032x}, valid={}, frame={:?}",
+      handle,
+      wm_platform::window_native_desktop(&window)?,
+      window.is_valid(),
+      window.frame()?
+    );
   }
   Ok(())
 }

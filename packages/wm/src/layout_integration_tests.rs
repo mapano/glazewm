@@ -86,45 +86,88 @@ pub(crate) fn manager(mut state: WmState) -> crate::wm::WindowManager {
 }
 
 #[test]
-fn cleanup_recovers_a_missed_application_after_transient_admission_failure() {
+fn cleanup_recovers_a_missed_application_after_transient_admission_failure(
+) {
   let (state, mut config, one, two, a, b) = fixture();
   let mut wm = manager(state);
   let native = NativeWindow::mock_with_id(919766);
-  let recovered = TilingWindow::mock().native(native.clone()).title("Code".into()).call();
-  let candidates = vec![a.native().clone(), b.native().clone(), native.clone(), native.clone()];
+  let recovered = TilingWindow::mock()
+    .native(native.clone())
+    .title("Code".into())
+    .call();
+  let candidates = vec![
+    a.native().clone(),
+    b.native().clone(),
+    native.clone(),
+    native.clone(),
+  ];
   let mut attempts = 0;
-  wm.reconcile_unmanaged_windows(candidates.clone(), &mut config, |_, _, _| {
-    attempts += 1;
-    anyhow::bail!("Shell ownership unavailable during application startup")
-  }).unwrap();
+  wm.reconcile_unmanaged_windows(
+    candidates.clone(),
+    &mut config,
+    |_, _, _| {
+      attempts += 1;
+      anyhow::bail!(
+        "Shell ownership unavailable during application startup"
+      )
+    },
+  )
+  .unwrap();
   assert_eq!(attempts, 2);
   assert!(wm.state.window_from_native(&native).is_none());
-  wm.reconcile_unmanaged_windows(candidates, &mut config, |_, state, _| {
-    attempts += 1;
-    attach_container(&recovered.clone().into(), &two.clone().into(), None)?;
-    assert_eq!(state.windows().len(), 3);
-    Ok(())
-  }).unwrap();
+  wm.reconcile_unmanaged_windows(
+    candidates,
+    &mut config,
+    |_, state, _| {
+      attempts += 1;
+      attach_container(
+        &recovered.clone().into(),
+        &two.clone().into(),
+        None,
+      )?;
+      assert_eq!(state.windows().len(), 3);
+      Ok(())
+    },
+  )
+  .unwrap();
   assert_eq!(attempts, 3); // Existing and already recovered HWNDs are skipped.
-  assert_eq!(wm.state.window_from_native(&native).unwrap().workspace().unwrap().id(), two.id());
+  assert_eq!(
+    wm.state
+      .window_from_native(&native)
+      .unwrap()
+      .workspace()
+      .unwrap()
+      .id(),
+    two.id()
+  );
   assert_eq!(a.workspace().unwrap().id(), one.id());
   assert_eq!(b.workspace().unwrap().id(), one.id());
   layout::validate(&wm.state.root_container.clone().into()).unwrap();
 }
 
 #[test]
-fn reconciliation_rolls_back_a_failed_candidate_without_losing_another_recovery() {
+fn reconciliation_rolls_back_a_failed_candidate_without_losing_another_recovery(
+) {
   let (state, mut config, _, two, _, _) = fixture();
   let mut wm = manager(state);
-  let bad = TilingWindow::mock().native(NativeWindow::mock_with_id(901)).call();
-  let good = TilingWindow::mock().native(NativeWindow::mock_with_id(902)).call();
+  let bad = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(901))
+    .call();
+  let good = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(902))
+    .call();
   let candidates = vec![bad.native().clone(), good.native().clone()];
-  wm.reconcile_unmanaged_windows(candidates, &mut config, |native, _, _| {
-    let window = if native == *bad.native() { &bad } else { &good };
-    attach_container(&window.clone().into(), &two.clone().into(), None)?;
-    anyhow::ensure!(native != *bad.native(), "Failed after attachment");
-    Ok(())
-  }).unwrap();
+  wm.reconcile_unmanaged_windows(
+    candidates,
+    &mut config,
+    |native, _, _| {
+      let window = if native == *bad.native() { &bad } else { &good };
+      attach_container(&window.clone().into(), &two.clone().into(), None)?;
+      anyhow::ensure!(native != *bad.native(), "Failed after attachment");
+      Ok(())
+    },
+  )
+  .unwrap();
   assert!(wm.state.window_from_native(&bad.native()).is_none());
   assert!(wm.state.window_from_native(&good.native()).is_some());
   layout::validate(&wm.state.root_container.clone().into()).unwrap();
@@ -143,12 +186,14 @@ fn reconciliation_never_admits_windows_while_paused() {
   assert_eq!(wm.state.windows().len(), 2);
 }
 
-/// Disabling layout memory never reads or replaces an existing layout file.
+/// Disabling layout memory never reads or replaces an existing layout
+/// file.
 #[test]
 fn disabled_layout_memory_leaves_saved_file_untouched() {
   let (mut state, mut config, _, _, _, _) = fixture();
   config.value.general.remember_window_layout = false;
-  let directory = std::env::temp_dir().join(format!("glazewm-no-history-{}", uuid::Uuid::new_v4()));
+  let directory = std::env::temp_dir()
+    .join(format!("glazewm-no-history-{}", uuid::Uuid::new_v4()));
   std::fs::create_dir_all(&directory).unwrap();
   config.path = directory.join("config.yaml");
   let path = layout_memory::LayoutMemory::path(&config);
@@ -173,15 +218,27 @@ fn disabled_layout_memory_retiles_without_snapshots() {
   let (mut state, mut config, _, _, a, _) = fixture();
   assert!(!ParsedConfig::default().general.remember_window_layout);
   config.value.general.remember_window_layout = false;
-  let floating = update_window_state(a.into(), WindowState::Floating(FloatingStateConfig::default()), &mut state, &config).unwrap();
+  let floating = update_window_state(
+    a.into(),
+    WindowState::Floating(FloatingStateConfig::default()),
+    &mut state,
+    &config,
+  )
+  .unwrap();
   assert!(state.layout_memory.temporary.is_empty());
-  assert!(floating.as_non_tiling_window().unwrap().insertion_target().is_none());
-  update_window_state(floating, WindowState::Tiling, &mut state, &config).unwrap();
+  assert!(floating
+    .as_non_tiling_window()
+    .unwrap()
+    .insertion_target()
+    .is_none());
+  update_window_state(floating, WindowState::Tiling, &mut state, &config)
+    .unwrap();
   layout::validate(&state.root_container.clone().into()).unwrap();
   assert!(state.layout_memory.temporary.is_empty());
 }
 
-/// Edits with memory disabled do not populate undo or schedule persistence.
+/// Edits with memory disabled do not populate undo or schedule
+/// persistence.
 #[test]
 fn disabled_layout_memory_does_not_record_edits() {
   let (state, mut config, _, _, a, _) = fixture();
@@ -191,18 +248,25 @@ fn disabled_layout_memory_does_not_record_edits() {
   wm.transaction(&mut config, "resize without history".into(), |_, _| {
     crate::commands::container::resize_tiling_container(&a.into(), 0.7);
     Ok(())
-  }).unwrap();
+  })
+  .unwrap();
   assert!(wm.state.layout_memory.undo.is_empty());
   assert!(wm.state.layout_memory.redo.is_empty());
   assert!(wm.state.layout_memory.drag_before.is_none());
   assert!(wm.state.layout_memory.dirty_since.is_none());
 }
 
-/// Adds another level to the existing BSP fixture and assigns uneven sizes.
+/// Adds another level to the existing BSP fixture and assigns uneven
+/// sizes.
 fn nested_fixture() -> (WmState, UserConfig, TilingWindow) {
   let (state, config, _, _, a, b) = fixture();
-  crate::commands::container::resize_tiling_container(&a.clone().into(), 0.6217009);
-  let c = TilingWindow::mock().native(NativeWindow::mock_with_id(103)).call();
+  crate::commands::container::resize_tiling_container(
+    &a.clone().into(),
+    0.6217009,
+  );
+  let c = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(103))
+    .call();
   attach_bsp_container(&c.into(), &b.into(), &config.value.gaps).unwrap();
   layout::validate(&state.root_container.clone().into()).unwrap();
   (state, config, a)
@@ -218,10 +282,15 @@ fn nested_removal_preserves_proportion_sum() {
 #[test]
 fn nested_replacement_preserves_proportions() {
   let (state, _, a) = nested_fixture();
-  let replacement = TilingWindow::mock().native(NativeWindow::mock_with_id(104)).call();
+  let replacement = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(104))
+    .call();
   crate::commands::container::replace_container(
-    &replacement.clone().into(), &a.parent().unwrap(), a.index(),
-  ).unwrap();
+    &replacement.clone().into(),
+    &a.parent().unwrap(),
+    a.index(),
+  )
+  .unwrap();
   assert!((replacement.tiling_size() - 0.6217009).abs() < 0.001);
   layout::validate(&state.root_container.clone().into()).unwrap();
 }
@@ -230,9 +299,16 @@ fn nested_replacement_preserves_proportions() {
 fn nested_minimize_restore_preserves_proportions() {
   let (mut state, config, a) = nested_fixture();
   let expected = LayoutSnapshot::capture(&state);
-  let minimized = update_window_state(a.into(), WindowState::Minimized, &mut state, &config).unwrap();
+  let minimized = update_window_state(
+    a.into(),
+    WindowState::Minimized,
+    &mut state,
+    &config,
+  )
+  .unwrap();
   layout::validate(&state.root_container.clone().into()).unwrap();
-  update_window_state(minimized, WindowState::Tiling, &mut state, &config).unwrap();
+  update_window_state(minimized, WindowState::Tiling, &mut state, &config)
+    .unwrap();
   layout::validate(&state.root_container.clone().into()).unwrap();
   assert_eq!(expected, LayoutSnapshot::capture(&state));
 }
@@ -504,8 +580,8 @@ fn command_undo_redo_retains_new_window_and_sync_failure_retains_work() {
   let before = (a.to_rect().unwrap(), b.to_rect().unwrap());
   wm.state.test_platform_sync.failure =
     Some("Injected transient setter failure".into());
-  assert!(wm
-    .process_commands(
+  assert!(
+    wm.process_commands(
       &vec![InvokeCommand::Swap {
         direction: None,
         container_id: Some(b.id())
@@ -514,7 +590,8 @@ fn command_undo_redo_retains_new_window_and_sync_failure_retains_work() {
       &mut config
     )
     .unwrap()
-    .sync_pending);
+    .sync_pending
+  );
   assert!(wm.state.pending_sync.has_changes());
   assert_ne!(a.to_rect().unwrap(), before.0);
   wm.state.test_platform_sync.failure = None;
@@ -764,7 +841,8 @@ fn randomized_swaps_and_rollbacks_preserve_tree() {
   for _ in 0..1000 {
     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
     let saved = TreeCheckpoint::capture(&root).unwrap();
-    crate::commands::container::swap(&a.clone().into(), &b.clone().into()).unwrap();
+    crate::commands::container::swap(&a.clone().into(), &b.clone().into())
+      .unwrap();
     if seed & 1 == 0 {
       a.set_tiling_size(f32::NAN);
       saved.restore();
@@ -879,7 +957,8 @@ fn serialization_roundtrip_and_bounded_history() {
   let mut memory = layout_memory::LayoutMemory::default();
   for _ in 0..230 {
     let before = LayoutSnapshot::capture(&state);
-    crate::commands::container::swap(&a.clone().into(), &b.clone().into()).unwrap();
+    crate::commands::container::swap(&a.clone().into(), &b.clone().into())
+      .unwrap();
     memory.record(before, &LayoutSnapshot::capture(&state), "swap".into());
   }
   assert_eq!(memory.undo.len(), 50);
@@ -911,20 +990,41 @@ fn one_shot_direction_is_consumed_only_by_insertion() {
 fn moving_all_nested_bsp_windows_leaves_no_stale_slots() {
   let (mut state, mut config, one, two, a, b) = fixture();
   config.value.general.remember_window_layout = false;
-  let c = TilingWindow::mock().native(NativeWindow::mock_with_id(103)).call();
-  let d = TilingWindow::mock().native(NativeWindow::mock_with_id(104)).call();
-  attach_bsp_container(&c.clone().into(), &b.clone().into(), &config.value.gaps).unwrap();
+  let c = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(103))
+    .call();
+  let d = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(104))
+    .call();
+  attach_bsp_container(
+    &c.clone().into(),
+    &b.clone().into(),
+    &config.value.gaps,
+  )
+  .unwrap();
   attach_container(&d.into(), &two.clone().into(), None).unwrap();
   for window in [a.clone(), b, c] {
     crate::commands::window::move_window_to_workspace(
-      window.into(), crate::models::WorkspaceTarget::Name("2".into()), &mut state, &config,
-    ).unwrap();
+      window.into(),
+      crate::models::WorkspaceTarget::Name("2".into()),
+      &mut state,
+      &config,
+    )
+    .unwrap();
     layout::validate(&state.root_container.clone().into()).unwrap();
   }
-  assert_eq!(one.child_count(), 0, "An empty workspace must not retain a split occupying a tile");
+  assert_eq!(
+    one.child_count(),
+    0,
+    "An empty workspace must not retain a split occupying a tile"
+  );
   crate::commands::window::move_window_to_workspace(
-    a.clone().into(), crate::models::WorkspaceTarget::Name("1".into()), &mut state, &config,
-  ).unwrap();
+    a.clone().into(),
+    crate::models::WorkspaceTarget::Name("1".into()),
+    &mut state,
+    &config,
+  )
+  .unwrap();
   assert_eq!(a.to_rect().unwrap(), one.to_rect().unwrap());
 }
 
@@ -934,33 +1034,58 @@ fn repeated_workspace_assignment_reapplies_the_current_layout() {
   config.value.general.toggle_workspace_on_refocus = false;
   assert!(state.windows_to_redraw().is_empty());
   state.layout_memory.sync_tasks.execute(
-    a.id(), crate::sync_tasks::Operation::Geometry, "stale".into(),
-    std::time::Instant::now(), || anyhow::bail!("Application was not ready"),
+    a.id(),
+    crate::sync_tasks::Operation::Geometry,
+    "stale".into(),
+    std::time::Instant::now(),
+    || anyhow::bail!("Application was not ready"),
   );
   crate::commands::window::move_window_to_workspace(
-    a.clone().into(), crate::models::WorkspaceTarget::Name("1".into()), &mut state, &config,
-  ).unwrap();
+    a.clone().into(),
+    crate::models::WorkspaceTarget::Name("1".into()),
+    &mut state,
+    &config,
+  )
+  .unwrap();
   let redraw = state.windows_to_redraw();
   assert!(redraw.iter().any(|w| w.id() == a.id()));
   assert!(redraw.iter().any(|w| w.id() == b.id()));
-  assert!(!state.layout_memory.sync_tasks.failures.contains_key(&(a.id(), crate::sync_tasks::Operation::Geometry)));
+  assert!(!state
+    .layout_memory
+    .sync_tasks
+    .failures
+    .contains_key(&(a.id(), crate::sync_tasks::Operation::Geometry)));
 }
 
 #[test]
 fn bsp_workspace_move_uses_destination_slots_instead_of_old_window_size() {
   let (mut state, mut config, one, two, a, b) = fixture();
   config.value.general.remember_window_layout = false;
-  let c = TilingWindow::mock().native(NativeWindow::mock_with_id(103)).call();
+  let c = TilingWindow::mock()
+    .native(NativeWindow::mock_with_id(103))
+    .call();
   attach_container(&c.clone().into(), &two.clone().into(), None).unwrap();
-  crate::commands::container::resize_tiling_container(&a.clone().into(), 0.8);
-  a.update_native_properties(|p| p.frame = Rect::from_xy(10, 20, 200, 300));
+  crate::commands::container::resize_tiling_container(
+    &a.clone().into(),
+    0.8,
+  );
+  a.update_native_properties(|p| {
+    p.frame = Rect::from_xy(10, 20, 200, 300)
+  });
   crate::commands::window::move_window_to_workspace(
-    a.clone().into(), crate::models::WorkspaceTarget::Name("2".into()), &mut state, &config,
-  ).unwrap();
+    a.clone().into(),
+    crate::models::WorkspaceTarget::Name("2".into()),
+    &mut state,
+    &config,
+  )
+  .unwrap();
   assert_eq!(b.to_rect().unwrap(), one.to_rect().unwrap());
   let destination = two.to_rect().unwrap();
   assert_eq!(a.to_rect().unwrap().height(), destination.height());
-  assert!((a.to_rect().unwrap().width() - c.to_rect().unwrap().width()).abs() <= 1);
+  assert!(
+    (a.to_rect().unwrap().width() - c.to_rect().unwrap().width()).abs()
+      <= 1
+  );
   assert_eq!(a.to_rect().unwrap().right, destination.right);
   assert_eq!(c.to_rect().unwrap().left, destination.left);
   layout::validate(&state.root_container.clone().into()).unwrap();

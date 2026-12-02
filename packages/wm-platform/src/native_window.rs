@@ -107,7 +107,10 @@ pub trait NativeWindowExtMacOs {
 #[cfg(target_os = "macos")]
 impl NativeWindowExtMacOs for NativeWindow {
   fn ax_ui_element(&self) -> &ThreadBound<CFRetained<AXUIElement>> {
-    self.inner.element().expect("Window has no native AXUIElement.")
+    self
+      .inner
+      .element()
+      .expect("Window has no native AXUIElement.")
   }
 
   fn bundle_id(&self) -> Option<String> {

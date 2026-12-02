@@ -23,8 +23,13 @@ pub struct UnmanagedEventSummary {
 }
 
 impl UnmanagedEventSummary {
-  /// Counts an ignored event without allocating per-event or per-window state.
-  pub fn record(&mut self, id: wm_platform::WindowId, now: std::time::Instant) {
+  /// Counts an ignored event without allocating per-event or per-window
+  /// state.
+  pub fn record(
+    &mut self,
+    id: wm_platform::WindowId,
+    now: std::time::Instant,
+  ) {
     self.flush(now);
     self.started.get_or_insert(now);
     self.count = self.count.saturating_add(1);
@@ -33,9 +38,13 @@ impl UnmanagedEventSummary {
     }
   }
 
-  /// Emits at most one summary every thirty seconds, including idle periods.
+  /// Emits at most one summary every thirty seconds, including idle
+  /// periods.
   pub fn flush(&mut self, now: std::time::Instant) {
-    if self.started.is_some_and(|at| now.saturating_duration_since(at).as_secs() >= 30) {
+    if self
+      .started
+      .is_some_and(|at| now.saturating_duration_since(at).as_secs() >= 30)
+    {
       tracing::debug!(count = self.count, handles = ?self.samples,
         "Ignored unmanaged window movement notifications");
       self.started = None;

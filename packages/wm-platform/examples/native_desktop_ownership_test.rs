@@ -1,12 +1,19 @@
-//! Regression checks on a message-only fixture; never shows user windows or
-//! switches desktops. Separate writer/reader processes simulate WM restart.
+//! Regression checks on a message-only fixture; never shows user windows
+//! or switches desktops. Separate writer/reader processes simulate WM
+//! restart.
+#[cfg(target_os = "windows")]
+use windows::{
+  core::w,
+  Win32::{
+    Foundation::{HINSTANCE, HWND},
+    UI::WindowsAndMessaging::{
+      CreateWindowExW, DestroyWindow, RemovePropW, HWND_MESSAGE,
+      WINDOW_EX_STYLE, WINDOW_STYLE,
+    },
+  },
+};
 #[cfg(target_os = "windows")]
 use wm_platform::{NativeWindow, NativeWindowWindowsExt};
-#[cfg(target_os = "windows")]
-use windows::{core::w, Win32::{Foundation::{HWND, HINSTANCE}, UI::WindowsAndMessaging::{
-  CreateWindowExW, DestroyWindow, RemovePropW, HWND_MESSAGE,
-  WINDOW_EX_STYLE, WINDOW_STYLE,
-}}};
 
 #[cfg(target_os = "windows")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,32 +34,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       assert_eq!(wm_platform::window_native_desktop(&window)?, owner);
       assert!(wm_platform::is_native_work_window(&window, owner));
       assert!(!wm_platform::is_native_work_window(&window, owner ^ 1));
-      println!("PASS: HWND={} owner={owner:032x}, public={:?}", window.id().0,
-        winvd::get_desktop_by_window(windows58::Win32::Foundation::HWND(window.id().0 as *mut _))
-          .and_then(|desktop| desktop.get_id()));
+      println!(
+        "PASS: HWND={} owner={owner:032x}, public={:?}",
+        window.id().0,
+        winvd::get_desktop_by_window(windows58::Win32::Foundation::HWND(
+          window.id().0 as *mut _
+        ))
+        .and_then(|desktop| desktop.get_id())
+      );
     }
     return Ok(());
   }
-  // Message-only STATIC fixtures have no shell desktop owner and cannot appear
-  // in the user's taskbar or Glaze workspace enumeration.
-  let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Glaze ownership test"),
-    WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, HINSTANCE(0), None) };
+  // Message-only STATIC fixtures have no shell desktop owner and cannot
+  // appear in the user's taskbar or Glaze workspace enumeration.
+  let hwnd = unsafe {
+    CreateWindowExW(
+      WINDOW_EX_STYLE(0),
+      w!("STATIC"),
+      w!("Glaze ownership test"),
+      WINDOW_STYLE(0),
+      0,
+      0,
+      0,
+      0,
+      HWND_MESSAGE,
+      None,
+      HINSTANCE(0),
+      None,
+    )
+  };
   assert_ne!(hwnd.0, 0, "Cannot create ownership fixture");
   struct Fixture(HWND);
-  impl Drop for Fixture { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } } }
+  impl Drop for Fixture {
+    fn drop(&mut self) {
+      unsafe {
+        let _ = DestroyWindow(self.0);
+      }
+    }
+  }
   let fixture = Fixture(hwnd);
   let window = NativeWindow::from_handle(hwnd.0);
   assert!(wm_platform::window_native_desktop(&window).is_err());
   let exe = std::env::current_exe()?;
-  for owner in [0xc161c0c754e5439aa8715103cc18bdb8u128, 0x7b052399fbce4437ae964a7ed1f470d5] {
+  for owner in [
+    0xc161c0c754e5439aa8715103cc18bdb8u128,
+    0x7b052399fbce4437ae964a7ed1f470d5,
+  ] {
     for mode in ["write", "check"] {
       let output = std::process::Command::new(&exe)
-        .args([mode, &hwnd.0.to_string(), &owner.to_string()]).output()?;
-      assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
+        .args([mode, &hwnd.0.to_string(), &owner.to_string()])
+        .output()?;
+      assert!(
+        output.status.success(),
+        "{mode}: {}",
+        String::from_utf8_lossy(&output.stderr)
+      );
     }
   }
   println!("PASS: ownership survives writer exit; separate reader recovers Work/Games correctly");
-  unsafe { RemovePropW(hwnd, w!("GlazeWM.NativeDesktop.v1.3"))?; }
+  unsafe {
+    RemovePropW(hwnd, w!("GlazeWM.NativeDesktop.v1.3"))?;
+  }
   assert!(wm_platform::window_native_desktop(&window).is_err());
   assert!(!wm_platform::is_native_work_window(&window, 1));
   println!("PASS: incomplete ownership is rejected");

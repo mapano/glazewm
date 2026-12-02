@@ -34,17 +34,26 @@ pub fn manage_window(
 ) -> anyhow::Result<()> {
   #[cfg(target_os = "windows")]
   if config.value.general.game_desktop.enabled {
-    match crate::game_desktop::route_window(&native_window, state, config) {
+    match crate::game_desktop::route_window(&native_window, state, config)
+    {
       Ok(true) => return Ok(()),
       Err(error) => state.game_desktop.report(&error),
       _ => {}
     }
-    // A launch on Games must reach Work before the native ownership guard and
-    // the suspended-desktop fence. Workspace rules run normally on return.
-    crate::game_desktop::route_assigned_work_window(&native_window, state, config)?;
-    if state.game_desktop.suspended { return Ok(()); }
+    // A launch on Games must reach Work before the native ownership guard
+    // and the suspended-desktop fence. Workspace rules run normally on
+    // return.
+    crate::game_desktop::route_assigned_work_window(
+      &native_window,
+      state,
+      config,
+    )?;
+    if state.game_desktop.suspended {
+      return Ok(());
+    }
     if let Some(home) = state.game_desktop.home {
-      // Check before check_is_manageable can uncloak another desktop's window.
+      // Check before check_is_manageable can uncloak another desktop's
+      // window.
       match wm_platform::window_native_desktop(&native_window) {
         Ok(owner) if owner == home => {}
         Ok(owner) => {
@@ -66,9 +75,10 @@ pub fn manage_window(
     .managed_owner_window(&native_window)
     .and_then(|owner| owner.workspace());
 
-  // Spotify (2026-11-24) and Code (2026-11-25) stayed absent after a missed
-  // admission. Do not erase native errors with unwrap_or(None): cleanup now
-  // retries visible unmanaged windows through these same ownership/rule gates.
+  // Spotify (2026-11-24) and Code (2026-11-25) stayed absent after a
+  // missed admission. Do not erase native errors with unwrap_or(None):
+  // cleanup now retries visible unmanaged windows through these same
+  // ownership/rule gates.
   let native_properties = match check_is_manageable(&native_window) {
     Ok(Some(properties)) => properties,
     Ok(None) => return Ok(()),
@@ -82,8 +92,11 @@ pub fn manage_window(
   // Excluded windows have never received WM effects. Do not cloak/show,
   // resize, focus, or add a taskbar tab just to detach them again.
   if config.ignores_on_manage(&native_properties) {
-    tracing::debug!(hwnd = native_window.id().0, process = native_properties.process_name,
-      "Window admission excluded by ignore rule");
+    tracing::debug!(
+      hwnd = native_window.id().0,
+      process = native_properties.process_name,
+      "Window admission excluded by ignore rule"
+    );
     if !state.ignored_windows.contains(&native_window) {
       state.ignored_windows.push(native_window);
     }
@@ -634,7 +647,10 @@ pub(crate) fn attach_bsp_container(
 ) -> anyhow::Result<()> {
   let split_container = wrap_bsp_sibling(sibling, gaps_config)?;
   attach_container(window, &split_container.into(), None)?;
-  sibling.workspace().context("No workspace.")?.set_next_split_direction(sibling.id(), None);
+  sibling
+    .workspace()
+    .context("No workspace.")?
+    .set_next_split_direction(sibling.id(), None);
   Ok(())
 }
 
@@ -648,9 +664,15 @@ pub(crate) fn move_bsp_container(
   // Use the normal move path: it transfers focus and removes obsolete
   // source branches, including chains of single-child BSP splits.
   crate::commands::container::move_container_within_tree(
-    window, &split_container.into(), 1, state,
+    window,
+    &split_container.into(),
+    1,
+    state,
   )?;
-  sibling.workspace().context("No workspace.")?.set_next_split_direction(sibling.id(), None);
+  sibling
+    .workspace()
+    .context("No workspace.")?
+    .set_next_split_direction(sibling.id(), None);
   Ok(())
 }
 
