@@ -38,11 +38,19 @@ Skrypt `resources/scripts/package-standalone.ps1` zbudował trzy programy x64 w 
 
 `out/GlazeWM-0.0.35-preview-x64.msi` ma sumę SHA-256 `312599299786ECD18DBAACD3C15676852B72C152F069D88A2A2156F6EDEDAE23`. Logi i sumy plików zapisano w `out/msi-0.0.35-x64-b8de2e71eb`. Katalog źródeł, cache, pliki pośrednie i MSI 0.0.34 usunięto. Do próby aktualizacji potrzebna będzie osobna kopia MSI 0.0.34.
 
-## Próba instalatora na czystym Windows
+## Odinstalowanie i ponowna instalacja 0.0.35
 
-Pełny odbiór wymaga osobnej interaktywnej sesji Windows x64 z uprawnieniami do instalacji. Na komputerze deweloperskim działa już GlazeWM z watcherem. Windows Sandbox jest niedostępny, a konto nie ma dostępu do maszyn Hyper-V.
+3 grudnia 2026 użytkownik odinstalował i ponownie zainstalował 0.0.35 na dotychczasowym profilu Windows. Po odinstalowaniu główny plik programu i wpis produktu w Windows były usunięte. Użytkownik potwierdził, że wpis autostartu zniknął. Odczyt rejestru przed reinstalacją potwierdził brak obu sprawdzanych wpisów GlazeWM.
+
+Po reinstalacji proces GlazeWM i watcher działały, a CLI odczytało wersję `0.0.35`. Konfiguracja, zapisany układ, jego poprzednia kopia i dane pulpitów Praca/Gry były identyczne z kopiami wykonanymi przed odinstalowaniem. Kopię z pulpitu usunięto po weryfikacji.
+
+Odczyt MSI pokazał, że oba wpisy autostartu zapisano w tabeli `RemoveRegistry`, której reguły dotyczą instalowania składnika. Pakiet nie zawiera osobnej akcji usuwania tych wpisów podczas odinstalowania. Wynik próby dotyczy sprawdzonego profilu Windows. [Dokumentacja Windows Installer](https://learn.microsoft.com/en-us/windows/win32/msi/removeregistryvalues-action).
+
+## Sprawdzenia odłożone wraz z T02
+
+T12 zamknięto po próbie lokalnej. Do osobnego przebiegu pozostają czysta instalacja, aktualizacja z 0.0.34 oraz pomiary wywołań natywnych i opóźnienia na rzeczywistych oknach. Na komputerze deweloperskim Windows Sandbox był niedostępny, a konto nie miało dostępu do Hyper-V.
 
 1. W czystej sesji zainstaluj podgląd 0.0.35, uruchom GlazeWM i potwierdź wersję oraz działanie CLI przez IPC. Sprawdź, czy rzeczywiste okna trafiają do układu i zmieniają obszar roboczy.
 2. Na osobnym punkcie kontrolnym zainstaluj 0.0.34 i sprawdź jego start. Zaktualizuj do 0.0.35 i sprawdź jeden wpis GlazeWM na liście aplikacji, wersję procesu i CLI oraz zachowanie konfiguracji.
-3. Odinstaluj 0.0.35 i sprawdź katalog programu, procesy, skróty, wpis autostartu i wpis CLI w `PATH`. Zachowaj logi MSI i wynik próby wraz z informacją o wersji Windows.
+3. Włącz autostart GlazeWM na koncie testowym i potwierdź, że wpis został zapisany. Odinstaluj 0.0.35 i sprawdź katalog programu, procesy, skróty, wpisy autostartu i wpis CLI w `PATH`. Zachowaj logi MSI i wynik próby wraz z informacją o wersji Windows.
 4. W obu wersjach zmierz liczbę wywołań Windows, bezczynność i opóźnienie przełączenia na tym samym zestawie okien i przy tych samych ustawieniach animacji.
