@@ -39,6 +39,7 @@ mod game_desktop;
 mod ignored_windows;
 mod ipc_server;
 mod layout;
+mod layout_maintenance;
 mod layout_memory;
 mod models;
 mod pending_sync;
@@ -207,36 +208,16 @@ async fn start_wm(
   let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
   cleanup_interval
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-  let mut layout_tick = tokio::time::interval(Duration::from_millis(4));
+  let mut maintenance = layout_maintenance::LayoutMaintenance::default();
   #[cfg(target_os = "windows")]
   let mut game_desktop_tick =
     tokio::time::interval(Duration::from_millis(250));
-  #[cfg(target_os = "windows")]
-  let mut last_preview = std::time::Instant::now();
-  layout_tick
-    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
   loop {
+    let maintenance_at =
+      maintenance.next_wake(&wm, &config, std::time::Instant::now());
     let res = tokio::select! {
-      _ = layout_tick.tick() => {
-        wm.unmanaged_event_summary.flush(std::time::Instant::now());
-        #[cfg(target_os = "windows")]
-        crate::commands::general::advance_workspace_animation(&mut wm.state, &config);
-        #[cfg(target_os = "windows")]
-        if !wm.state.is_paused && !wm.state.game_desktop.suspended && last_preview.elapsed() >= Duration::from_millis(32) {
-          crate::events::update_drop_preview(&mut wm.state, &config);
-          last_preview = std::time::Instant::now();
-        }
-        if let Err(error) = crate::commands::general::retry_pending_sync(&mut wm.state, &config) {
-          wm.state.layout_memory.error = Some(error.to_string());
-        }
-        if !wm.state.is_paused && wm.state.layout_memory.dirty_since
-          .is_some_and(|time| time.elapsed() >= Duration::from_millis(750)) {
-          if let Err(error) = WindowManager::save_layout(&mut wm.state, &config) {
-            wm.state.layout_memory.error = Some(error.to_string());
-            wm.state.layout_memory.dirty_since = None;
-          }
-        }
+      _ = layout_maintenance::wait_until(maintenance_at) => {
+        maintenance.run(&mut wm, &config, std::time::Instant::now());
         Ok(())
       },
       _ = async {
@@ -274,6 +255,10 @@ async fn start_wm(
           tracing::debug!("Received window event: {:?}", event);
         }
         wm.unmanaged_event_summary.flush(std::time::Instant::now());
+        #[cfg(target_os = "windows")]
+        if matches!(event, wm_platform::WindowEvent::MovedOrResized { is_interactive_start: true, .. }) {
+          maintenance.begin_preview(std::time::Instant::now());
+        }
         wm.process_event(PlatformEvent::Window(event), &mut config)
       },
       Some(()) = display_listener.next_event() => {

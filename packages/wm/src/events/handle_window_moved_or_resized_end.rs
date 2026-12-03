@@ -320,19 +320,24 @@ enum DropPosition {
 /// drop. No platform synchronization or IPC events are performed during
 /// prediction.
 #[cfg(target_os = "windows")]
-pub fn update_drop_preview(state: &mut WmState, config: &UserConfig) {
+pub fn update_drop_preview(
+  state: &mut WmState,
+  config: &UserConfig,
+) -> bool {
+  let mut tracking_drag = false;
   let dragged = state.windows().into_iter().find_map(|w| {
     w.active_drag().filter(|drag| !drag.is_from_floating)?;
+    tracking_drag = true;
     w.as_non_tiling_window().cloned()
   });
   let Some(window) = dragged else {
     state.drop_preview = None;
-    return;
+    return tracking_drag;
   };
   let Ok(checkpoint) = crate::layout::TreeCheckpoint::capture(
     &state.root_container.clone().into(),
   ) else {
-    return;
+    return true;
   };
   let pending = state.pending_sync.clone();
   let memory = state.layout_memory.clone();
@@ -357,6 +362,7 @@ pub fn update_drop_preview(state: &mut WmState, config: &UserConfig) {
     }
     Err(_) => state.drop_preview = None,
   }
+  true
 }
 
 /// Gets the drop position for a window based on the mouse position.

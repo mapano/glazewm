@@ -937,6 +937,23 @@ pub struct WorkspaceAnimation {
   active: Option<animation::Animation<WorkspaceSlideOverlay>>,
 }
 
+#[cfg(target_os = "windows")]
+impl WorkspaceAnimation {
+  pub(crate) fn next_frame_at(
+    &self,
+    effects_enabled: bool,
+    now: Instant,
+  ) -> Option<Instant> {
+    self.active.as_ref().map(|animation| {
+      if effects_enabled {
+        animation.next_frame_at()
+      } else {
+        now
+      }
+    })
+  }
+}
+
 /// Prepares resources on their owning thread and starts compositor-driven
 /// animation. Only the GDI fallback requires per-frame ticks.
 #[cfg(target_os = "windows")]

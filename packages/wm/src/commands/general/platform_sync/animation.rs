@@ -37,6 +37,10 @@ pub(super) struct Animation<O> {
 }
 
 impl<O> Animation<O> {
+  pub(super) fn next_frame_at(&self) -> Instant {
+    (self.last_frame + self.interval).min(self.started + self.duration)
+  }
+
   pub(super) fn start(
     overlays: Vec<O>,
     settings: &WorkspaceSwitchAnimationConfig,

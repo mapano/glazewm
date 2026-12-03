@@ -153,6 +153,15 @@ impl SyncTasks {
       .collect()
   }
 
+  pub(crate) fn next_due_at(&self) -> Option<Instant> {
+    self
+      .failures
+      .values()
+      .filter(|task| task.phase != Phase::Exhausted)
+      .map(|task| task.next_attempt)
+      .min()
+  }
+
   /// Cancels a superseded singleton target without affecting other
   /// operations.
   pub fn retain_target(&mut self, operation: Operation, target: Uuid) {

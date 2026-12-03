@@ -23,6 +23,12 @@ pub struct UnmanagedEventSummary {
 }
 
 impl UnmanagedEventSummary {
+  pub(crate) fn next_flush_at(&self) -> Option<std::time::Instant> {
+    self
+      .started
+      .map(|at| at + std::time::Duration::from_secs(30))
+  }
+
   /// Counts an ignored event without allocating per-event or per-window
   /// state.
   pub fn record(
@@ -41,10 +47,7 @@ impl UnmanagedEventSummary {
   /// Emits at most one summary every thirty seconds, including idle
   /// periods.
   pub fn flush(&mut self, now: std::time::Instant) {
-    if self
-      .started
-      .is_some_and(|at| now.saturating_duration_since(at).as_secs() >= 30)
-    {
+    if self.next_flush_at().is_some_and(|at| now >= at) {
       tracing::debug!(count = self.count, handles = ?self.samples,
         "Ignored unmanaged window movement notifications");
       self.started = None;

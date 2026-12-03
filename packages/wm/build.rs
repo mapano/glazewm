@@ -14,21 +14,26 @@ fn main() {
   ] {
     println!("cargo:rerun-if-changed={path}");
   }
-  let revision = std::process::Command::new("git")
-    .args(["rev-parse", "--short=12", "HEAD"])
-    .output()
-    .ok()
-    .filter(|o| o.status.success())
-    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    .unwrap_or_else(|| "unknown".into());
+  println!("cargo:rerun-if-env-changed=WM_SOURCE_REVISION");
+  let archived_revision = std::env::var("WM_SOURCE_REVISION").ok();
+  let revision = archived_revision.clone().unwrap_or_else(|| {
+    std::process::Command::new("git")
+      .args(["rev-parse", "--short=12", "HEAD"])
+      .output()
+      .ok()
+      .filter(|o| o.status.success())
+      .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+      .unwrap_or_else(|| "unknown".into())
+  });
   let stamp = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map_or(0, |d| d.as_millis());
-  let dirty = std::process::Command::new("git")
-    .args(["status", "--porcelain", "--untracked-files=normal"])
-    .output()
-    .ok()
-    .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+  let dirty = archived_revision.is_none()
+    && std::process::Command::new("git")
+      .args(["status", "--porcelain", "--untracked-files=normal"])
+      .output()
+      .ok()
+      .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
   println!(
     "cargo:rustc-env=WM_BUILD_ID={revision}{}-{stamp}",
     if dirty { "-dirty" } else { "" }

@@ -112,7 +112,7 @@
     </StandardDirectory>
 
     <!-- Add CLI directory to PATH. -->
-    <Component Id="Custom_AddPathEnv" Guid="66a4be46-19ae-4ed4-944f-b01673887f64" KeyPath="yes">
+    <Component Id="Custom_AddPathEnv" Directory="INSTALLFOLDER" Guid="66a4be46-19ae-4ed4-944f-b01673887f64" KeyPath="yes">
       <Environment
         Id="Custom_PathEnv"
         Value="[INSTALLFOLDER]\cli"
@@ -125,7 +125,7 @@
     </Component>
 
     <!-- Remove auto-launch registry values on uninstall. -->
-    <Component Id="Custom_RemoveAutoLaunchRegistry" Guid="B1A2C3D4-E5F6-47A8-9B0C-1234567890AB">
+    <Component Id="Custom_RemoveAutoLaunchRegistry" Directory="INSTALLFOLDER" Guid="B1A2C3D4-E5F6-47A8-9B0C-1234567890AB">
       <!-- `RegistryValue` with `KeyPath="yes"` is needed for component state tracking. -->
       <RegistryValue
         Root="HKLM"
