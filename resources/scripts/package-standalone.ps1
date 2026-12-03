@@ -93,8 +93,12 @@ try {
       if ((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne "$VersionNumber.0") { throw "Version mismatch for $($entry.Value)" }
       if ($entry.Key -ne 'Custom_RootWatcherExe') {
         $versionLog = Join-Path $logs "$($entry.Value)-version.log"
-        Invoke-Logged $exe @('--version') $versionLog
-        if ((Get-Content -LiteralPath $versionLog -Raw).Trim() -ne "glazewm $VersionNumber") { throw "Unexpected --version output for $exe" }
+        $process = Start-Process -FilePath $exe -ArgumentList '--version' -WindowStyle Hidden -Wait -PassThru `
+          -RedirectStandardOutput $versionLog -RedirectStandardError "$versionLog.stderr"
+        $reportedVersion = Get-Content -LiteralPath $versionLog -Raw
+        if ($process.ExitCode -ne 0 -or ([string]$reportedVersion).Trim() -ne "glazewm $VersionNumber") {
+          throw "Unexpected --version result for $exe. See $versionLog"
+        }
       }
       $hashes[$entry.Value] = $hash
     }

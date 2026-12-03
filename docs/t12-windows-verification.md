@@ -1,0 +1,48 @@
+# T12. Pomiary i pakowanie na Windows
+
+## Pomiary release
+
+Porównanie na Windows 11 IoT Enterprise 24H2 (26100), Ryzen 7 7800X3D, x64, z tym samym kompilatorem Rust `1.99.0-nightly (c4af71034 2026-07-06)`. Bazą jest `develop` z commitu `8c023513`, a wersją po zmianach `578842ec`. Benchmark przełączenia używa tej samej konfiguracji testowej, syntetycznych okien i 50 wpisów historii. Tabela pokazuje medianę P95 z trzech przebiegów każdej wersji, uruchamianych parami na zmianę.
+
+| Okna | P95 przed | P95 po | Różnica |
+| ---: | ---: | ---: | ---: |
+| 10 | 0,113 ms | 0,090 ms | −20% |
+| 50 | 0,356 ms | 0,378 ms | +6% |
+| 100 | 0,677 ms | 0,680 ms | +0,5% |
+| 250 | 9,071 ms | 9,396 ms | +4% |
+
+Każdy przebieg wyemitował 600 zdarzeń i ten sam rozmiar danych dla danej liczby okien. Pierwsze porównanie wskazywało większy wzrost opóźnień. Kolejne trzy pary wykazały zmienność, np. przy 250 oknach P95 wynosiło od 9,07 do 9,37 ms dla bazy i od 9,22 do 10,24 ms dla wersji po zmianach. To pomiar przełączenia w modelu. Czas od polecenia do wyświetlenia okien przez Windows wymaga próby na osobnym pulpicie.
+
+W jednosekundowej próbie bezczynnej pętli obsługi układu poprzedni timer wybudził ją 65 razy. Praca wewnątrz jego obsługi zajęła łącznie 0,154 ms. Pętla budzona terminami miała 0 wybudzeń i 0 ms pracy w tym samym scenariuszu. Licznik prób synchronizacji w testowym adapterze wyniósł zero. Pomiar obejmuje timer układu. Nadal działają okresowe sprawdzenia pulpitu Praca/Gry i sprzątanie. Pomiar wszystkich natywnych wywołań Windows oraz czasu pracy całego procesu jest otwarty.
+
+Oba benchmarki modelu i benchmark bezczynności uruchamia polecenie:
+
+```powershell
+cargo test -p wm --release --locked release_benchmark -- --ignored --test-threads=1 --nocapture
+```
+
+Do porównań przełączenia można zastąpić filtr `release_benchmark` przez `workspace_release_benchmark` i wykonać polecenie w obu wersjach na tej samej maszynie.
+
+## Sprawdzenia lokalne
+
+| Sprawdzenie | Wynik |
+| --- | --- |
+| Cały workspace na Windows x64 | 231 zaliczonych, 0 błędów, 20 domyślnie pominiętych. Trzy benchmarki release uruchomiono osobno. |
+| Skrypt edycji przypisań gier | Zaliczone starsze konfiguracje, obie składnie list YAML, cytowanie, zapis atomowy i odrzucanie niepoprawnych zmian. |
+| Formatowanie | `cargo fmt --all --check` przeszło dla całego workspace. |
+| Clippy | Wszystkie pakiety, cele i opcje skompilowały się z `-D clippy::correctness -D clippy::suspicious`. Pozostały ostrzeżenia, m.in. o stylu i deklaracjach niewykorzystanych zależności. |
+
+## Pakiet podglądowy 0.0.35
+
+Skrypt `resources/scripts/package-standalone.ps1` zbudował trzy programy x64 w trybie release z commitu `578842ec` i zapakował je przez WiX 4.0.6 z rozszerzeniem UI. Ścieżka robocza bez polskich znaków pozwoliła skompresować pliki. Po rozpakowaniu MSI sprawdzono trzy pliki po sumach SHA-256, architekturę i numery wersji. GlazeWM i CLI zwróciły `glazewm 0.0.35`. MSI zachowuje identyfikator aktualizacji wersji 0.0.34 i ma osobny identyfikator produktu. Pakiet podglądowy jest niepodpisany.
+
+`out/GlazeWM-0.0.35-preview-x64.msi` ma sumę SHA-256 `312599299786ECD18DBAACD3C15676852B72C152F069D88A2A2156F6EDEDAE23`. Logi i sumy plików zapisano w `out/msi-0.0.35-x64-b8de2e71eb`. Katalog źródeł, cache i pliki pośrednie zostały usunięte. MSI 0.0.34 zachowano do próby aktualizacji.
+
+## Próba instalatora na czystym Windows
+
+Pełny odbiór wymaga osobnej interaktywnej sesji Windows x64 z uprawnieniami do instalacji. Na komputerze deweloperskim działa już GlazeWM z watcherem. Windows Sandbox jest niedostępny, a konto nie ma dostępu do maszyn Hyper-V.
+
+1. W czystej sesji zainstaluj podgląd 0.0.35, uruchom GlazeWM i potwierdź wersję oraz działanie CLI przez IPC. Sprawdź, czy rzeczywiste okna trafiają do układu i zmieniają obszar roboczy.
+2. Na osobnym punkcie kontrolnym zainstaluj 0.0.34 i sprawdź jego start. Zaktualizuj do 0.0.35 i sprawdź jeden wpis GlazeWM na liście aplikacji, wersję procesu i CLI oraz zachowanie konfiguracji.
+3. Odinstaluj 0.0.35 i sprawdź katalog programu, procesy, skróty, wpis autostartu i wpis CLI w `PATH`. Zachowaj logi MSI i wynik próby wraz z informacją o wersji Windows.
+4. W obu wersjach zmierz liczbę wywołań Windows, bezczynność i opóźnienie przełączenia na tym samym zestawie okien i przy tych samych ustawieniach animacji.
