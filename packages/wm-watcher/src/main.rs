@@ -17,6 +17,7 @@ use recovery::{Recovery, RecoveryState};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
   tracing_subscriber::fmt().init();
+  tracing::info!("GlazeWM watcher started (PID {})", std::process::id());
 
   let parent = std::env::var("GLAZEWM_WATCHED_PID")
     .ok()
@@ -205,6 +206,10 @@ async fn refresh_snapshot<
   match snapshot {
     Ok(Ok(snapshot)) => {
       if recovery.replace(snapshot) {
+        tracing::info!(
+          managed_windows = recovery.handles.len(),
+          "Watcher recovery snapshot ready"
+        );
         return None;
       }
       tracing::warn!(

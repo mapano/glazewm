@@ -34,8 +34,11 @@ pub fn manage_window(
 ) -> anyhow::Result<()> {
   #[cfg(target_os = "windows")]
   if config.value.general.game_desktop.enabled {
-    match crate::game_desktop::route_window(&native_window, state, config)
-    {
+    match crate::game_desktop::route_new_window(
+      &native_window,
+      state,
+      config,
+    ) {
       Ok(true) => return Ok(()),
       Err(error) => state.game_desktop.report(&error),
       _ => {}

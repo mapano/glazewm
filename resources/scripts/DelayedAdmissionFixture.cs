@@ -22,11 +22,8 @@ class DelayedAdmissionFixture : Form {
     Shown += (sender, args) => File.WriteAllText(Path.Combine(directory, "handle.txt"), Handle.ToInt64().ToString());
     timer.Interval = 100;
     timer.Tick += (sender, args) => {
-      var path = Path.Combine(directory, "command.txt");
-      if (!File.Exists(path)) return;
-      var command = File.ReadAllText(path).Trim();
-      if (command == "close") { Close(); return; }
-      if (command == "admit" && !eligible) {
+      if (File.Exists(Path.Combine(directory, "close"))) { Close(); return; }
+      if (!eligible && File.Exists(Path.Combine(directory, "admit"))) {
         // No ShowWindow, Activate, HWND recreation or position change.
         SetWindowLong(Handle, -20, GetWindowLong(Handle, -20) & ~0x80);
         eligible = true;

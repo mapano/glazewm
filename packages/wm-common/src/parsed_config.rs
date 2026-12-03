@@ -172,6 +172,10 @@ pub struct GameDesktopConfig {
   pub game_directories: Vec<String>,
   /// Explicit application names selected in the window assignment dialog.
   pub game_processes: Vec<String>,
+  /// Displays whose fullscreen games move to the games desktop.
+  /// Entries are "primary", Windows monitor hardware IDs, or device
+  /// paths. Omitting the list keeps routing enabled on every display.
+  pub routing_monitors: Option<Vec<String>>,
   /// Hidden shell commands when entering/leaving the dedicated desktop.
   pub enter_commands: Vec<String>,
   pub leave_commands: Vec<String>,
@@ -185,6 +189,7 @@ impl Default for GameDesktopConfig {
       work_desktop: None,
       game_directories: Vec::new(),
       game_processes: Vec::new(),
+      routing_monitors: None,
       enter_commands: Vec::new(),
       leave_commands: Vec::new(),
     }

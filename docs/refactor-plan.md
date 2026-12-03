@@ -32,7 +32,7 @@ Przebudowę warto prowadzić małymi zmianami, od testów regresji i granicy mi�
 | Etap | Zadanie | Zakres i warunek ukończenia |
 | --- | --- | --- |
 | 0 · Baza | **T01 · Lokalne uruchamianie testów** | **Zakończone.** Na Windows uruchamiamy cały workspace. Testy CLI, makr, formatu IPC, Ping/Pong, błędnego przeniesienia i pętli zdarzeń są częścią zwykłego przebiegu. [Oba runnery zaliczone](https://github.com/mapano/glazewm/actions/runs/46401490714). |
-| 0 · Baza | **T02 · Fixture rzeczywistej sesji** | Skrypty przyjmują ścieżkę do zbudowanego CLI i korzystają z tymczasowego profilu WM oraz własnych okien. Scenariusz zamyka fixture i zachowuje raport także po niepowodzeniu. Oddzielnie uruchamia się opóźnione przyjęcie okna, Praca/Gry i odzyskanie po awarii. |
+| 0 · Baza | **T02 · Fixture rzeczywistej sesji** | Runner i trzy scenariusze są przygotowane. Skrypty przyjmują ścieżkę do zbudowanego CLI, tworzą osobny profil WM i zapisują raport po sukcesie lub błędzie. Sprawdzenie kompilacji fixture i odmowy startu zaliczone. Do odbioru pozostaje przebieg natywny w odizolowanej sesji Windows. |
 | 0 · Baza | **T03 · Sprawdzalny rdzeń na macOS** | **Zakończone.** Makiety macOS nie tworzą obiektów AppKit ani AX. Testy modelu i IPC działają także na macOS, a osobne przypadki sprawdzają ukrywanie przez DWM na Windows i przesuwanie okna poza widoczny obszar na macOS. Testy pakietu `wm` przeszły na macOS Intel. Kompilacja przeszła też dla Apple Silicon. [Zaliczony przebieg](https://github.com/mapano/glazewm/actions/runs/46408816262). |
 | 1 · Model | **T04 · Jedno API modyfikacji drzewa** | **Zakończone.** Wspólne API sprawdza rodzica i aktualizuje połączenia, kolejność fokusu oraz proporcje. Regresje obejmują podmianę jedynego dziecka splitu, grupę 130 okien, blokadę układu, zagnieżdżone BSP i odrzucenie błędnego ruchu bez zmiany drzewa. Lokalnie na Windows przeszło 176 testów, dwa benchmarki release i test konfiguracji przypisań gier. [Testy CI zaliczone na Windows i macOS Intel](https://github.com/mapano/glazewm/actions/runs/46412006063). |
 | 1 · Model | **T05 · Granica zatwierdzania i efektów** | **Zakończone.** Odrzucenie transakcji modelu zwraca `success: false`. Zatwierdzona operacja zwraca `success: true`, a przy zaległej synchronizacji także `data.syncPending: true`. `query layout-status` pokazuje bieżący stan. GlazeWM automatycznie ponawia efekty natywne. Regresje sprawdzają układ, konfigurację, zdarzenia i historię po odrzuceniu, zatwierdzeniu oraz ponowieniu. Lokalnie na Windows przeszło 181 testów i oba benchmarki release. [Testy CI zaliczone na Windows i macOS Intel](https://github.com/mapano/glazewm/actions/runs/46882400420). |
@@ -90,4 +90,22 @@ cargo test -p wm --release --locked release_benchmark -- --ignored --test-thread
 cargo test -p wm-platform --locked nearest_display_on_live_desktop -- --ignored
 ```
 
-Ostatnia komenda wymaga sesji z widocznym oknem aplikacji. Skrypty [verify-game-desktop.ps1](../resources/scripts/verify-game-desktop.ps1) i [verify-delayed-admission.ps1](../resources/scripts/verify-delayed-admission.ps1) sterują prawdziwym pulpitem i używają aktywnej konfiguracji. Ich miejsce jest w osobnej sesji testowej po przygotowaniu T02.
+Ostatnia komenda wymaga sesji z widocznym oknem aplikacji.
+
+### T02 — scenariusze natywne Windows
+
+W interaktywnej, przeznaczonej do testów maszynie Windows uruchom zbudowane binaria z jednego katalogu. Runner odmówi startu, gdy wykryje działający GlazeWM, watcher albo zajęty port IPC. Każdy scenariusz używa własnego `config.yaml`, logów i okna testowego. Scenariusz gier tworzy lub ponownie wykorzystuje pulpit o nazwie `GlazeWM Fixture Games` w tej sesji.
+
+```powershell
+cargo build --workspace --locked
+$cli = './target/debug/glazewm-cli.exe'
+./resources/scripts/verify-wm-session.ps1 -Scenario DelayedAdmission -CliPath $cli -IsolatedSession
+./resources/scripts/verify-wm-session.ps1 -Scenario GameDesktop -CliPath $cli -IsolatedSession
+./resources/scripts/verify-wm-session.ps1 -Scenario WatcherRecovery -CliPath $cli -IsolatedSession
+```
+
+Wynik każdej próby trafia do `out/wm-session-tests/<scenariusz>-<id>/result.json`. Test watchera kończy proces testowego WM po potwierdzeniu ukrycia okna i sprawdza, czy watcher przywrócił widoczność tego samego uchwytu. Tryb `-PrepareOnly` kompiluje fixture i generuje profil bez uruchamiania procesów. Automatyczne sprawdzenie przygotowania trzech profili i raportów odmowy działa także wtedy, gdy lokalny WM jest uruchomiony.
+
+```powershell
+./resources/scripts/test-wm-session-fixture.ps1 -CliPath $cli
+```

@@ -149,6 +149,11 @@ impl Write for RotatingWriter {
 pub fn setup_logging(
   verbosity: &Verbosity,
 ) -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard> {
+  if let Some(directory) =
+    std::env::var_os("GLAZEWM_LOG_DIR").filter(|path| !path.is_empty())
+  {
+    return setup_in(Path::new(&directory), verbosity);
+  }
   let directory = home::home_dir()
     .context("Unable to get home directory")?
     .join(".glzr/glazewm");

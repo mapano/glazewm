@@ -6,7 +6,8 @@ use std::{
 
 use wm_common::GameDesktopConfig;
 use wm_platform::{
-  NativeDesktop, NativeWindow, NativeWindowWindowsExt, WindowId,
+  Display, DisplayDeviceExtWindows, NativeDesktop, NativeWindow,
+  NativeWindowWindowsExt, WindowId,
 };
 
 use crate::{
@@ -387,16 +388,64 @@ fn matches_game_application(
 /// games.
 fn is_fullscreen(
   window: &NativeWindow,
-  state: &WmState,
+  display: &Display,
 ) -> anyhow::Result<bool> {
   if window.is_minimized()? {
     return Ok(false);
   }
-  let monitor = state.dispatcher.nearest_display(window)?.bounds()?;
   Ok(wm_platform::covers_native_monitor(
     &window.frame()?,
-    &monitor,
+    &display.bounds()?,
   ))
+}
+
+fn matches_routing_monitor(
+  monitors: &[String],
+  primary: bool,
+  hardware_id: Option<&str>,
+  device_path: Option<&str>,
+) -> bool {
+  monitors.iter().any(|entry| {
+    let entry = entry.trim();
+    !entry.is_empty()
+      && ((primary && entry.eq_ignore_ascii_case("primary"))
+        || [hardware_id, device_path]
+          .into_iter()
+          .flatten()
+          .any(|id| entry.eq_ignore_ascii_case(id)))
+  })
+}
+
+fn routes_from_display(display: &Display, monitors: &[String]) -> bool {
+  let primary = display.is_primary().unwrap_or(false);
+  if matches_routing_monitor(monitors, primary, None, None) {
+    return true;
+  }
+  if monitors.iter().all(|entry| {
+    entry.trim().is_empty() || entry.trim().eq_ignore_ascii_case("primary")
+  }) {
+    return false;
+  }
+  display.main_device().is_ok_and(|device| {
+    matches_routing_monitor(
+      monitors,
+      primary,
+      device.hardware_id().as_deref(),
+      device.device_path().as_deref(),
+    )
+  })
+}
+
+fn is_steam_big_picture(
+  window: &NativeWindow,
+  process: &str,
+  class: &str,
+) -> bool {
+  process.eq_ignore_ascii_case("steamwebhelper")
+    && class == "SDL_app"
+    && window
+      .title()
+      .is_ok_and(|title| title.starts_with("Steam Big Picture"))
 }
 
 /// Detaches without ignore's show/cloak/geometry/effect setters on a game.
@@ -426,13 +475,32 @@ pub fn route_window(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<bool> {
+  route_game(window, state, config, false)
+}
+
+/// Keeps games on unlisted displays out of normal workspace rules even
+/// when a newly opened window has not entered fullscreen yet.
+pub fn route_new_window(
+  window: &NativeWindow,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  route_game(window, state, config, true)
+}
+
+fn route_game(
+  window: &NativeWindow,
+  state: &mut WmState,
+  config: &UserConfig,
+  new_window: bool,
+) -> anyhow::Result<bool> {
   let settings = &config.value.general.game_desktop;
   if !settings.enabled {
     return Ok(false);
   }
   #[cfg(test)]
   {
-    let _ = (window, state);
+    let _ = (window, state, new_window);
     return Ok(false);
   }
   #[allow(unreachable_code)]
@@ -452,8 +520,24 @@ pub fn route_window(
     // Display-mode switches and closing shell windows can briefly make a
     // monitor/frame unavailable. Retry observation later without blocking
     // restoration of a different, already-isolated game.
-    if !already_on_games && !is_fullscreen(window, state).unwrap_or(false)
-    {
+    let display = if already_on_games {
+      None
+    } else {
+      state.dispatcher.nearest_display(window).ok()
+    };
+    let fullscreen = display.as_ref().is_some_and(|display| {
+      is_fullscreen(window, display).unwrap_or(false)
+    });
+    if !(already_on_games || fullscreen || new_window) {
+      return Ok(false);
+    }
+    let keep_on_display = !already_on_games
+      && settings.routing_monitors.as_ref().is_some_and(|monitors| {
+        display
+          .as_ref()
+          .is_some_and(|display| !routes_from_display(display, monitors))
+      });
+    if !(already_on_games || fullscreen || new_window && keep_on_display) {
       return Ok(false);
     }
     let process = window.process_name()?;
@@ -462,9 +546,17 @@ pub fn route_window(
       wm_platform::window_executable_path(window).unwrap_or_default();
     let automatic =
       is_game(&process, &class, &path, &settings.game_directories);
-    if !automatic && !matches_game_application(&process, settings) {
+    if !(automatic
+      || matches_game_application(&process, settings)
+      || keep_on_display && is_steam_big_picture(window, &process, &class))
+    {
       return Ok(false);
     }
+    if keep_on_display {
+      detach_game(window, state)?;
+      return Ok(true);
+    }
+
     let destination = state.game_desktop.destination(settings)?;
     let foreground =
       state.dispatcher.focused_window().ok().as_ref() == Some(window);
@@ -1002,6 +1094,33 @@ pub fn toggle(
 mod tests {
   use super::*;
   use crate::traits::CommonGetters;
+
+  #[test]
+  fn game_routing_matches_only_primary_or_explicitly_selected_displays() {
+    let monitor_path = r"\\?\DISPLAY#DEL1234#7";
+    let monitors =
+      vec!["primary".into(), "GSM1234".into(), monitor_path.into()];
+    assert!(matches_routing_monitor(&monitors, true, None, None));
+    assert!(matches_routing_monitor(
+      &monitors,
+      false,
+      Some("gsm1234"),
+      None
+    ));
+    assert!(matches_routing_monitor(
+      &monitors,
+      false,
+      None,
+      Some(monitor_path)
+    ));
+    assert!(!matches_routing_monitor(
+      &monitors,
+      false,
+      Some("SMKD1CE"),
+      None
+    ));
+    assert!(!matches_routing_monitor(&[], true, None, None));
+  }
 
   #[test]
   fn removing_work_reanchors_only_after_windows_reports_the_new_topology()

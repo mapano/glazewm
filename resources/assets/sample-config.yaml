@@ -6,6 +6,8 @@ general:
     game_directories: []
     # Application names explicitly marked as games in the assignment dialog.
     game_processes: []
+    # Optional: restrict routing by primary display, hardware ID, or device path.
+    # routing_monitors: ['primary']
     enter_commands: []
     leave_commands: []
   # Retain layout snapshots for saving, undo and restoration (off by default).

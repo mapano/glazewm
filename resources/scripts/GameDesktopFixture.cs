@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 class GameDesktopFixture : Form {
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   readonly string directory;
-  string previous = "";
+  bool fullscreen;
   readonly Timer timer = new Timer();
 
   GameDesktopFixture(string output) {
@@ -22,13 +22,9 @@ class GameDesktopFixture : Form {
     Shown += (sender, args) => File.WriteAllText(Path.Combine(directory, "handle.txt"), Handle.ToInt64().ToString());
     timer.Interval = 100;
     timer.Tick += (sender, args) => {
-      string commandPath = Path.Combine(directory, "command.txt");
-      if (!File.Exists(commandPath)) return;
-      string command = File.ReadAllText(commandPath).Trim();
-      if (command == previous) return;
-      previous = command;
-      if (command == "close") { Close(); return; }
-      if (command == "fullscreen") {
+      if (File.Exists(Path.Combine(directory, "close"))) { Close(); return; }
+      if (!fullscreen && File.Exists(Path.Combine(directory, "fullscreen"))) {
+        fullscreen = true;
         WindowState = FormWindowState.Normal;
         FormBorderStyle = FormBorderStyle.None;
         Bounds = Screen.FromControl(this).Bounds;
