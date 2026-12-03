@@ -36,7 +36,7 @@ Do porównań przełączenia można zastąpić filtr `release_benchmark` przez `
 
 Skrypt `resources/scripts/package-standalone.ps1` zbudował trzy programy x64 w trybie release z commitu `578842ec` i zapakował je przez WiX 4.0.6 z rozszerzeniem UI. Ścieżka robocza bez polskich znaków pozwoliła skompresować pliki. Po rozpakowaniu MSI sprawdzono trzy pliki po sumach SHA-256, architekturę i numery wersji. GlazeWM i CLI zwróciły `glazewm 0.0.35`. MSI zachowuje identyfikator aktualizacji wersji 0.0.34 i ma osobny identyfikator produktu. Pakiet podglądowy jest niepodpisany.
 
-`out/GlazeWM-0.0.35-preview-x64.msi` ma sumę SHA-256 `312599299786ECD18DBAACD3C15676852B72C152F069D88A2A2156F6EDEDAE23`. Logi i sumy plików zapisano w `out/msi-0.0.35-x64-b8de2e71eb`. Katalog źródeł, cache i pliki pośrednie zostały usunięte. MSI 0.0.34 zachowano do próby aktualizacji.
+`out/GlazeWM-0.0.35-preview-x64.msi` ma sumę SHA-256 `312599299786ECD18DBAACD3C15676852B72C152F069D88A2A2156F6EDEDAE23`. Logi i sumy plików zapisano w `out/msi-0.0.35-x64-b8de2e71eb`. Katalog źródeł, cache, pliki pośrednie i MSI 0.0.34 usunięto. Do próby aktualizacji potrzebna będzie osobna kopia MSI 0.0.34.
 
 ## Próba instalatora na czystym Windows
 
