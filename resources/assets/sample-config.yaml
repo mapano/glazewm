@@ -1,4 +1,7 @@
 general:
+  # Empty manages all monitors. Otherwise list hardware IDs, device paths,
+  # or device names on Windows, or display UUIDs on macOS.
+  managed_monitors: []
   # Native Windows desktop isolation for fullscreen games (optional).
   game_desktop:
     enabled: false

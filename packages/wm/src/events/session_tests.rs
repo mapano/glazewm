@@ -182,6 +182,53 @@ fn display(
 }
 
 #[test]
+fn monitor_selection_releases_excluded_windows_and_recovers_from_no_match()
+{
+  let (mut state, mut config, _, _, window, _) = fixture();
+  let (wide_display, wide) = display(1, 0, 96);
+  let (other_display, mut other) = display(2, 1200, 144);
+  other.hardware_id = Some("DELA28A".into());
+  state.monitors()[0].set_native_properties(wide.clone());
+
+  config.value.general.managed_monitors = vec![" dela28a ".into()];
+  let mut wm = manager(state);
+  let mut source = observer(&window.native());
+  source.displays = Ok(vec![
+    (wide_display.clone(), wide.clone()),
+    (other_display.clone(), other.clone()),
+  ]);
+  send(
+    &mut wm,
+    &mut config,
+    &mut source,
+    PlatformEvent::DisplaySettingsChanged,
+  );
+  assert_eq!(wm.state.monitors().len(), 1);
+  assert_eq!(wm.state.monitors()[0].native_properties().handle, 2);
+  assert!(wm.state.windows().is_empty());
+
+  source.displays = Ok(vec![(wide_display.clone(), wide.clone())]);
+  send(
+    &mut wm,
+    &mut config,
+    &mut source,
+    PlatformEvent::DisplaySettingsChanged,
+  );
+  assert!(wm.state.monitors().is_empty());
+  assert!(wm.state.focused_container().is_none());
+
+  config.value.general.managed_monitors.clear();
+  source.displays = Ok(vec![(wide_display, wide), (other_display, other)]);
+  send(
+    &mut wm,
+    &mut config,
+    &mut source,
+    PlatformEvent::DisplaySettingsChanged,
+  );
+  assert_eq!(wm.state.monitors().len(), 2);
+}
+
+#[test]
 fn monitor_unplug_on_games_moves_workspaces_and_defers_native_sync() {
   let (mut state, mut config, one, _, a, _) = fixture();
   let (main_display, main) = display(1, 0, 96);

@@ -10,7 +10,7 @@ use crate::{
       move_container_within_tree, replace_container,
       wrap_in_split_container,
     },
-    window::{set_window_size, update_window_state},
+    window::{release_window, set_window_size, update_window_state},
   },
   events::update_floating_window_position,
   models::{
@@ -41,6 +41,10 @@ pub fn handle_window_moved_or_resized_end(
     return Ok(());
   };
 
+  if state.is_on_excluded_monitor(&window.native(), config) {
+    return release_window(window.clone(), state, config);
+  }
+
   match &window {
     WindowContainer::NonTilingWindow(window) => {
       let is_maximized = try_warn!(window.native().is_maximized());
@@ -49,9 +53,12 @@ pub fn handle_window_moved_or_resized_end(
         properties.is_maximized = is_maximized;
       });
 
-      let nearest_monitor = state
-        .nearest_monitor(&window.native())
-        .context("Failed to get workspace of nearest monitor.")?;
+      let Some(nearest_monitor) =
+        state.nearest_monitor(&window.native(), config)
+      else {
+        window.set_active_drag(None);
+        return Ok(());
+      };
 
       let should_fullscreen = window.should_fullscreen(
         &nearest_monitor

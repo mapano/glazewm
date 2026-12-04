@@ -7,9 +7,40 @@ use crate::{
     set_focused_descendant,
   },
   models::WindowContainer,
-  traits::{CommonGetters, WindowGetters},
+  pending_sync::ReleasedWindow,
+  traits::{CommonGetters, PositionGetters, WindowGetters},
+  user_config::UserConfig,
   wm_state::WmState,
 };
+
+pub fn release_window(
+  window: WindowContainer,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let restore_frame = if config.hide_method_for(&window)
+    == wm_common::HideMethod::PlaceInCorner
+    && matches!(
+      window.display_state(),
+      wm_common::DisplayState::Hiding | wm_common::DisplayState::Hidden
+    )
+    && !window.app_hidden()
+  {
+    Some(window.to_rect()?)
+  } else {
+    None
+  };
+  unmanage_window(window.clone(), state)?;
+  // Keep the OS foreground on the released window when the user has
+  // dragged it away. The model still publishes its own focus change.
+  state.pending_sync.acknowledge_focus();
+  state.is_focus_synced = false;
+  state.pending_sync.released_windows.push(ReleasedWindow {
+    window,
+    restore_frame,
+  });
+  Ok(())
+}
 
 #[allow(clippy::needless_pass_by_value)]
 pub fn unmanage_window(

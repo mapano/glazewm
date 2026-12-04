@@ -2,9 +2,12 @@ use anyhow::Context;
 use wm_platform::{Dispatcher, Display};
 
 use crate::{
-  commands::monitor::{
-    add_monitor, move_bounded_workspaces_to_new_monitor, remove_monitor,
-    sort_monitors, update_monitor,
+  commands::{
+    monitor::{
+      add_monitor, move_bounded_workspaces_to_new_monitor, remove_monitor,
+      sort_monitors, update_monitor,
+    },
+    window::release_window,
   },
   models::{Monitor, NativeMonitorProperties},
   traits::{CommonGetters, PositionGetters, WindowGetters},
@@ -36,8 +39,12 @@ pub fn handle_display_settings_changed(
   #[cfg(target_os = "windows")]
   state.cancel_overlays();
 
+  let selection = &config.value.general.managed_monitors;
+  let (mut unmatched_displays, excluded_displays): (Vec<_>, Vec<_>) =
+    displays
+      .into_iter()
+      .partition(|(_, properties)| properties.is_selected(selection));
   let mut pending_monitors = state.monitors();
-  let mut unmatched_displays = displays;
 
   // Match each display to an existing monitor and update it.
   for strength in 0..3 {
@@ -83,17 +90,39 @@ pub fn handle_display_settings_changed(
     new_monitors.push(monitor);
   }
 
-  // Remove monitors that no longer have a corresponding display and move
-  // their workspaces to other monitors.
-  //
-  // Prevent removal of the last monitor (i.e. for when all monitors are
-  // disconnected). This will cause the WM's monitors to temporarily
-  // mismatch the OS monitor state, however, it'll be updated correctly
-  // when a new monitor is connected again.
+  // Use only surviving monitors as migration targets. With an explicit
+  // selection the layout may be empty until a selected display returns.
+  let surviving_monitor = state.monitors().into_iter().find(|monitor| {
+    !pending_monitors.iter().any(|old| old.id() == monitor.id())
+  });
   for monitor in pending_monitors {
-    if state.monitors().len() > 1 {
-      remove_monitor(monitor, state, config)?;
+    let target_monitor = if selection.is_empty() {
+      surviving_monitor.clone().or_else(|| {
+        state
+          .monitors()
+          .into_iter()
+          .find(|m| m.id() != monitor.id())
+      })
+    } else {
+      surviving_monitor.clone()
+    };
+    if selection.is_empty() && target_monitor.is_none() {
+      continue;
     }
+    let excluded = !monitor.native_properties().is_selected(selection)
+      || excluded_displays
+        .iter()
+        .any(|(display, _)| *display == monitor.native());
+    if excluded || target_monitor.is_none() {
+      for window in monitor
+        .descendants()
+        .filter_map(|container| container.as_window_container().ok())
+        .collect::<Vec<_>>()
+      {
+        release_window(window, state, config)?;
+      }
+    }
+    remove_monitor(monitor, target_monitor.as_ref(), state, config)?;
   }
 
   // Sort monitors by position.

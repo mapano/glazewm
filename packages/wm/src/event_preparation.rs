@@ -165,7 +165,10 @@ pub fn prepare(
             return (Decision::NoChange, reads);
           }
         }
-      } else {
+      } else if !is_interactive_end
+        || config.value.general.managed_monitors.is_empty()
+        || state.ignored_windows.contains(native)
+      {
         return (Decision::NoChange, reads);
       }
     }

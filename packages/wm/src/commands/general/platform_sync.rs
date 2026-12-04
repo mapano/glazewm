@@ -65,18 +65,16 @@ pub fn platform_sync(
   // An OS focus acknowledgement may arrive before the next retry and
   // clear needs_focus_update; it must not swallow the IPC notification.
   if state.pending_sync.needs_focus_notification() {
-    let focused = state
-      .focused_container()
-      .context("No focused container.")
-      .and_then(|focused| focused.to_dto());
-    let focused = match focused {
-      Ok(focused) => focused,
-      Err(_) if backed_off => return Ok(()),
-      Err(error) => return finish_sync(Err(error), state),
-    };
-    state.emit_event(WmEvent::FocusChanged {
-      focused_container: focused,
-    });
+    if let Some(focused) = state.focused_container() {
+      let focused = match focused.to_dto() {
+        Ok(focused) => focused,
+        Err(_) if backed_off => return Ok(()),
+        Err(error) => return finish_sync(Err(error), state),
+      };
+      state.emit_event(WmEvent::FocusChanged {
+        focused_container: focused,
+      });
+    }
     state.pending_sync.acknowledge_focus_notification();
   }
   if backed_off {
@@ -204,6 +202,36 @@ fn finish_sync(
   result
 }
 
+#[cfg(target_os = "windows")]
+fn restore_released_window(
+  window: &WindowContainer,
+) -> anyhow::Result<()> {
+  use wm_platform::WindowRecoveryEffect;
+
+  let native = window.native();
+  native.set_cloaked(false)?;
+  if !window.app_hidden()
+    && window.state() != WindowState::Minimized
+    && window.display_state() != DisplayState::Shown
+    && !native.is_minimized()?
+  {
+    native.show()?;
+  }
+  for result in [
+    WindowRecoveryEffect::Taskbar.apply(&native),
+    WindowRecoveryEffect::Border.apply(&native),
+    WindowRecoveryEffect::Opacity.apply(&native),
+    native.set_corner_style(&CornerStyle::Default),
+    native.set_title_bar_visibility(true),
+    native.set_z_order(&WindowZOrder::Normal),
+  ] {
+    if let Err(error) = result {
+      tracing::debug!(%error, id = %window.id(), "Could not reset a released window effect");
+    }
+  }
+  Ok(())
+}
+
 fn platform_sync_native(
   state: &mut WmState,
   config: &UserConfig,
@@ -213,6 +241,41 @@ fn platform_sync_native(
     return Ok(());
   }
   let now = Instant::now();
+  let mut release_error = None;
+  for release in state.pending_sync.released_windows.clone() {
+    if !executor.allowed() {
+      return Ok(());
+    }
+    let window = &release.window;
+    let native = window.native();
+    if state.window_from_native(&native).is_none()
+      && !crate::events::window_lifecycle::Lifetime::observe(&native)
+        .ended(window)
+    {
+      let restored = (|| -> anyhow::Result<()> {
+        if let Some(frame) = release.restore_frame {
+          native.set_frame(&frame)?;
+        }
+        #[cfg(target_os = "windows")]
+        restore_released_window(window)?;
+        Ok(())
+      })();
+      if let Err(error) = restored {
+        release_error.get_or_insert_with(|| {
+          error
+            .context(format!("Restoring released window {}", window.id()))
+        });
+        continue;
+      }
+    }
+    state
+      .pending_sync
+      .released_windows
+      .retain(|pending| pending.window.id() != window.id());
+  }
+  if let Some(error) = release_error {
+    return Err(error);
+  }
   // This is reached only after the native work-desktop guard. Reload
   // itself plans changes and never shows/cloaks/reorders work windows.
   #[cfg(target_os = "windows")]
@@ -287,8 +350,13 @@ fn platform_sync_native(
       return Ok(());
     }
   }
-  let focused_container =
-    state.focused_container().context("No focused container.")?;
+  let Some(focused_container) = state.focused_container() else {
+    state.pending_sync.acknowledge_focus();
+    state.pending_sync.acknowledge_redraw();
+    state.pending_sync.acknowledge_effects();
+    state.prev_effects_window = None;
+    return Ok(());
+  };
   state
     .layout_memory
     .sync_tasks

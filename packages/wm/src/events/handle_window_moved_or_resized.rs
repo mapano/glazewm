@@ -12,7 +12,7 @@ use wm_platform::{NativeWindow, Rect};
 use crate::{
   commands::{
     container::{flatten_split_container, move_container_within_tree},
-    window::update_window_state,
+    window::{manage_window, release_window, update_window_state},
   },
   events::handle_window_moved_or_resized_end,
   models::{Monitor, NonTilingWindow, WindowContainer},
@@ -24,21 +24,36 @@ use crate::{
 #[allow(clippy::too_many_lines)]
 pub fn handle_window_moved_or_resized(
   native_window: &NativeWindow,
-  // LINT: `is_interactive_start` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   is_interactive_start: bool,
-  // LINT: `is_interactive_end` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   is_interactive_end: bool,
   state: &mut WmState,
-  config: &UserConfig,
+  config: &mut UserConfig,
   mut reads: crate::event_preparation::Reads,
 ) -> anyhow::Result<()> {
   let found_window = state.window_from_native(native_window);
 
+  if found_window.is_none()
+    && is_interactive_end
+    && !config.value.general.managed_monitors.is_empty()
+    && !state.ignored_windows.contains(native_window)
+  {
+    return manage_window(native_window.clone(), None, state, config);
+  }
+
   if let Some(window) = found_window {
     if window.app_hidden() {
       return Ok(());
+    }
+    if (is_interactive_end
+      || (window.active_drag().is_none()
+        && !is_interactive_start
+        && window.display_state() == DisplayState::Shown
+        && window
+          .workspace()
+          .is_some_and(|workspace| workspace.is_displayed())))
+      && state.is_on_excluded_monitor(native_window, config)
+    {
+      return release_window(window, state, config);
     }
     if window.is_tiling_window()
       && (is_interactive_start || is_interactive_end)
@@ -214,9 +229,11 @@ pub fn handle_window_moved_or_resized(
       return Ok(());
     }
 
-    let nearest_monitor = state
-      .nearest_monitor(&window.native())
-      .context("No nearest monitor.")?;
+    let Some(nearest_monitor) =
+      state.nearest_monitor(&window.native(), config)
+    else {
+      return Ok(());
+    };
 
     // For `HideMethod::PlaceInCorner`, hiding/showing is implemented by
     // repositioning the window. Since the OS won't emit real

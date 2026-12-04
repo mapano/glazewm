@@ -10,6 +10,7 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PendingSync {
+  pub(super) released_windows: Vec<ReleasedWindow>,
   reload_resets: HashMap<Uuid, ReloadReset>,
   deferred_reload_commands: Vec<wm_common::InvokeCommand>,
   #[cfg(target_os = "windows")]
@@ -49,6 +50,12 @@ pub struct PendingSync {
   needs_cursor_jump: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReleasedWindow {
+  pub window: crate::models::WindowContainer,
+  pub restore_frame: Option<wm_platform::Rect>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReloadReset {
   pub visibility: bool,
@@ -66,6 +73,7 @@ impl PendingSync {
   pub fn has_changes(&self) -> bool {
     !self.deferred_reload_commands.is_empty()
       || !self.reload_resets.is_empty()
+      || !self.released_windows.is_empty()
       || !self.windows_to_minimize.is_empty()
       || !self.containers_to_redraw.is_empty()
       || !self.workspaces_to_reorder.is_empty()
@@ -80,6 +88,7 @@ impl PendingSync {
   #[cfg(test)]
   pub fn clear(&mut self) -> &mut Self {
     self.reload_resets.clear();
+    self.released_windows.clear();
     self.deferred_reload_commands.clear();
     self.reset_after_pause()
   }

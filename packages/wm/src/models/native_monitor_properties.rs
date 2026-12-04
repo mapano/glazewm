@@ -20,6 +20,28 @@ pub struct NativeMonitorProperties {
 }
 
 impl NativeMonitorProperties {
+  pub fn is_selected(&self, monitors: &[String]) -> bool {
+    monitors.is_empty()
+      || monitors.iter().map(|name| name.trim()).any(|name| {
+        if name.is_empty() {
+          return false;
+        }
+        #[cfg(target_os = "windows")]
+        let identifiers = [
+          Some(self.device_name.as_str()),
+          self.device_path.as_deref(),
+          self.hardware_id.as_deref(),
+        ];
+        #[cfg(target_os = "macos")]
+        let identifiers = [Some(self.device_uuid.as_str())];
+
+        identifiers
+          .into_iter()
+          .flatten()
+          .any(|identifier| identifier.eq_ignore_ascii_case(name))
+      })
+  }
+
   /// Stable monitor key, preferring the OS device path over a transient
   /// handle.
   pub fn stable_key(&self) -> String {

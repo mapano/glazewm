@@ -18,11 +18,19 @@ pub fn reload_config(
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
   // Keep reference to old config for comparison.
-  #[cfg(target_os = "windows")]
   let old_config = config.value.clone();
 
   // Re-evaluate user config file and set its values in state.
   config.reload()?;
+
+  if old_config.general.managed_monitors
+    != config.value.general.managed_monitors
+  {
+    let displays = crate::events::read_displays(&state.dispatcher)?;
+    crate::events::handle_display_settings_changed(
+      state, config, displays,
+    )?;
+  }
 
   update_workspace_configs(state, config)?;
 
@@ -109,6 +117,8 @@ pub fn reload_config(
       != config.value.general.game_desktop.game_processes
     || old_config.general.game_desktop.routing_monitors
       != config.value.general.game_desktop.routing_monitors
+    || old_config.general.game_desktop.preferred_monitor
+      != config.value.general.game_desktop.preferred_monitor
   {
     // Enumerate and route native windows only after a successful commit.
     state.pending_sync.reclassify_games =
@@ -136,7 +146,9 @@ pub(crate) fn run_deferred_reload_commands(
   }
   WindowManager::run_commands(
     &commands,
-    state.focused_container().context("No focused container.")?,
+    state
+      .focused_container()
+      .unwrap_or_else(|| state.root_container.clone().into()),
     state,
     config,
   )?;

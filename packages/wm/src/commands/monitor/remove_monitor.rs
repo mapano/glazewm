@@ -1,4 +1,3 @@
-use anyhow::Context;
 use tracing::info;
 use wm_common::WmEvent;
 
@@ -16,16 +15,11 @@ use crate::{
 #[allow(clippy::needless_pass_by_value)]
 pub fn remove_monitor(
   monitor: Monitor,
+  target_monitor: Option<&Monitor>,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   info!("Removing monitor: {monitor}");
-
-  let target_monitor = state
-    .monitors()
-    .into_iter()
-    .find(|m| m.id() != monitor.id())
-    .context("No target monitor to move workspaces.")?;
 
   // Avoid moving empty workspaces.
   let workspaces_to_move =
@@ -33,7 +27,11 @@ pub fn remove_monitor(
       workspace.has_children() || workspace.config().keep_alive
     });
 
-  for workspace in workspaces_to_move {
+  for (workspace, target_monitor) in
+    workspaces_to_move.filter_map(|workspace| {
+      target_monitor.map(|target| (workspace, target))
+    })
+  {
     state
       .layout_memory
       .monitor_homes
@@ -47,7 +45,7 @@ pub fn remove_monitor(
       state,
     )?;
 
-    sort_workspaces(&target_monitor, config)?;
+    sort_workspaces(target_monitor, config)?;
 
     state.emit_event(WmEvent::WorkspaceUpdated {
       updated_workspace: workspace.to_dto()?,

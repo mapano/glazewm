@@ -108,9 +108,9 @@ pub fn handle_mouse_move(
       }
     } else {
       // Focus the monitor if no window is under the cursor.
-      let cursor_monitor = state
-        .monitor_at_point(position)
-        .context("No monitor under cursor.")?;
+      let Some(cursor_monitor) = state.monitor_at_point(position) else {
+        return Ok(());
+      };
 
       let focused_monitor = state
         .focused_container()

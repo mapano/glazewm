@@ -32,6 +32,16 @@ pub fn manage_window(
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
+  if !config.value.general.managed_monitors.is_empty()
+    && state.nearest_monitor(&native_window, config).is_none()
+  {
+    return Ok(());
+  }
+  let preserve_foreground =
+    !config.value.general.managed_monitors.is_empty()
+      && state.dispatcher.focused_window().is_ok_and(|foreground| {
+        state.is_on_excluded_monitor(&foreground, config)
+      });
   #[cfg(target_os = "windows")]
   if config.value.general.game_desktop.enabled {
     match crate::game_desktop::route_new_window(
@@ -179,6 +189,9 @@ pub fn manage_window(
     if !should_preserve_workspace_focus {
       state.pending_sync.queue_focus_change();
     }
+    if preserve_foreground {
+      state.pending_sync.acknowledge_focus();
+    }
 
     // Normally, a `PlatformEvent::WindowFocused` event is what triggers
     // focus effects and workspace reordering to be applied. However, when
@@ -294,7 +307,7 @@ fn create_window(
     target_parent_with_owner(target_parent, owner_workspace);
 
   let nearest_monitor = state
-    .nearest_monitor(&native_window)
+    .nearest_monitor(&native_window, config)
     .context("No nearest monitor.")?;
 
   let nearest_workspace = nearest_monitor

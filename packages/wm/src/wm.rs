@@ -582,6 +582,22 @@ impl WindowManager {
       Some(id) => state.container_by_id(id).with_context(|| {
         format!("No container found with the given ID '{id}'.")
       })?,
+      None
+        if commands.iter().all(|command| {
+          matches!(
+            command,
+            InvokeCommand::ShellExec { .. }
+              | InvokeCommand::WmExit
+              | InvokeCommand::WmReloadConfig
+              | InvokeCommand::WmTogglePause
+              | InvokeCommand::WmRedraw
+          )
+        }) =>
+      {
+        state
+          .focused_container()
+          .unwrap_or_else(|| state.root_container.clone().into())
+      }
       None => state
         .focused_container()
         .context("No subject container for command.")?,
@@ -1324,6 +1340,11 @@ impl WindowManager {
         if !state.is_paused {
           state.layout_memory.sync_tasks = Default::default();
           state.pending_sync.reset_after_pause();
+          if !config.value.general.managed_monitors.is_empty() {
+            let displays =
+              crate::events::read_displays(&state.dispatcher)?;
+            handle_display_settings_changed(state, config, displays)?;
+          }
           state
             .pending_sync
             .queue_container_to_redraw(state.root_container.clone());

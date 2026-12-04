@@ -70,6 +70,9 @@ impl Default for GapsConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct GeneralConfig {
+  /// Monitor identifiers accepted for window management. An empty list
+  /// includes every detected monitor.
+  pub managed_monitors: Vec<String>,
   /// Isolates fullscreen games on a native Windows desktop.
   pub game_desktop: GameDesktopConfig,
   /// Whether to retain layout snapshots for saving, undo and restoration.
@@ -112,6 +115,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
   fn default() -> Self {
     GeneralConfig {
+      managed_monitors: Vec::new(),
       game_desktop: GameDesktopConfig::default(),
       remember_window_layout: false,
       cursor_jump: CursorJumpConfig::default(),
@@ -176,6 +180,9 @@ pub struct GameDesktopConfig {
   /// Entries are "primary", Windows monitor hardware IDs, or device
   /// paths. Omitting the list keeps routing enabled on every display.
   pub routing_monitors: Option<Vec<String>>,
+  /// Windows monitor hardware ID or device path. While attached, games
+  /// stay on this display instead of moving to the native games desktop.
+  pub preferred_monitor: Option<String>,
   /// Hidden shell commands when entering/leaving the dedicated desktop.
   pub enter_commands: Vec<String>,
   pub leave_commands: Vec<String>,
@@ -190,6 +197,7 @@ impl Default for GameDesktopConfig {
       game_directories: Vec::new(),
       game_processes: Vec::new(),
       routing_monitors: None,
+      preferred_monitor: None,
       enter_commands: Vec::new(),
       leave_commands: Vec::new(),
     }

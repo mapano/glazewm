@@ -156,16 +156,25 @@ impl WmState {
     // Get the originally focused window when the WM was started.
     let focused_window = self.dispatcher.focused_window().ok();
 
-    // Create a monitor, and consequently a workspace, for each detected
-    // native monitor.
+    // Create a monitor and workspace for each selected native display.
+    let selection = &config.value.general.managed_monitors;
     for native_display in self.dispatcher.sorted_displays()? {
       if let Ok(native_properties) =
         NativeMonitorProperties::try_from(&native_display)
       {
+        if !native_properties.is_selected(selection) {
+          continue;
+        }
         let monitor =
           add_monitor(native_display, native_properties, self)?;
         move_bounded_workspaces_to_new_monitor(&monitor, self, config)?;
       }
+    }
+
+    if self.monitors().is_empty() && !selection.is_empty() {
+      tracing::info!("No selected monitor is currently connected");
+      self.has_initialized = true;
+      return Ok(());
     }
 
     // Manage windows in reverse z-order (bottom to top). This helps to
@@ -174,7 +183,7 @@ impl WmState {
       self.dispatcher.visible_windows()?.into_iter().rev()
     {
       let nearest_workspace = self
-        .nearest_monitor(&native_window)
+        .nearest_monitor(&native_window, config)
         .and_then(|m| m.displayed_workspace());
 
       if let Some(workspace) = nearest_workspace {
@@ -187,6 +196,9 @@ impl WmState {
       }
     }
 
+    let preserve_foreground = focused_window
+      .as_ref()
+      .is_some_and(|window| self.is_on_excluded_monitor(window, config));
     let container_to_focus = focused_window
       .and_then(|focused_window| {
         self.window_from_native(&focused_window).map(Into::into)
@@ -196,12 +208,12 @@ impl WmState {
       .context("Failed to get container to focus.")?;
 
     set_focused_descendant(&container_to_focus, None);
-    self.is_focus_synced = true;
+    self.is_focus_synced = !preserve_foreground;
 
-    self
-      .pending_sync
-      .queue_focus_change()
-      .queue_all_effects_update();
+    if !preserve_foreground {
+      self.pending_sync.queue_focus_change();
+    }
+    self.pending_sync.queue_all_effects_update();
 
     for workspace in self.workspaces() {
       self.pending_sync.queue_workspace_to_reorder(workspace);
@@ -242,16 +254,36 @@ impl WmState {
   /// Gets the monitor that encompasses the largest portion of a given
   /// window.
   ///
-  /// Defaults to the first monitor if the nearest monitor is invalid.
+  /// Defaults to the first monitor only when every display is allowed.
   pub fn nearest_monitor(
     &self,
     native_window: &NativeWindow,
+    config: &UserConfig,
   ) -> Option<Monitor> {
     self
       .monitor_from_native(
         &self.dispatcher.nearest_display(native_window).ok()?,
       )
-      .or(self.monitors().first().cloned())
+      .or_else(|| {
+        if config.value.general.managed_monitors.is_empty() {
+          self.monitors().into_iter().next()
+        } else {
+          None
+        }
+      })
+  }
+
+  /// Requires positive native evidence before releasing a managed window.
+  pub fn is_on_excluded_monitor(
+    &self,
+    window: &NativeWindow,
+    config: &UserConfig,
+  ) -> bool {
+    !config.value.general.managed_monitors.is_empty()
+      && self
+        .dispatcher
+        .nearest_display(window)
+        .is_ok_and(|display| self.monitor_from_native(&display).is_none())
   }
 
   /// Gets monitor that corresponds to the given `Display`.

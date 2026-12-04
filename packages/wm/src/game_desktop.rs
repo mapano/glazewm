@@ -7,7 +7,7 @@ use std::{
 use wm_common::GameDesktopConfig;
 use wm_platform::{
   Display, DisplayDeviceExtWindows, NativeDesktop, NativeWindow,
-  NativeWindowWindowsExt, WindowId,
+  NativeWindowWindowsExt, Rect, WindowId,
 };
 
 use crate::{
@@ -436,6 +436,84 @@ fn routes_from_display(display: &Display, monitors: &[String]) -> bool {
   })
 }
 
+fn preferred_game_display(
+  state: &WmState,
+  settings: &GameDesktopConfig,
+  managed_monitors: &[String],
+) -> Option<Display> {
+  let selected = settings.preferred_monitor.as_ref()?;
+  let matches = |properties: &crate::models::NativeMonitorProperties| {
+    matches_routing_monitor(
+      std::slice::from_ref(selected),
+      false,
+      properties.hardware_id.as_deref(),
+      properties.device_path.as_deref(),
+    )
+  };
+  let managed = state.monitors().into_iter().find_map(|monitor| {
+    let properties = monitor.native_properties();
+    let display = monitor.native();
+    (matches(&properties) && display.bounds().is_ok()).then_some(display)
+  });
+  if managed.is_some() || managed_monitors.is_empty() {
+    return managed;
+  }
+  // The explicitly configured gaming screen can be outside the tiling
+  // layout. It remains a valid destination for games from managed screens.
+  state
+    .dispatcher
+    .sorted_displays()
+    .ok()?
+    .into_iter()
+    .find(|display| {
+      crate::models::NativeMonitorProperties::try_from(display)
+        .is_ok_and(|properties| matches(&properties))
+    })
+}
+
+fn preferred_game_frame(
+  fullscreen: bool,
+  frame: &Rect,
+  bounds: &Rect,
+  work_area: &Rect,
+) -> Rect {
+  if fullscreen {
+    bounds.clone()
+  } else {
+    frame
+      .clamp_size(work_area.width(), work_area.height())
+      .translate_to_center(work_area)
+  }
+}
+
+fn move_game_to_display(
+  window: &NativeWindow,
+  state: &mut WmState,
+  current: Option<&Display>,
+  target: &Display,
+  fullscreen: bool,
+) -> anyhow::Result<()> {
+  detach_game(window, state)?;
+  if current.is_some_and(|display| display.id() == target.id())
+    || window.is_minimized()?
+  {
+    return Ok(());
+  }
+
+  window.set_frame(&preferred_game_frame(
+    fullscreen,
+    &window.frame()?,
+    &target.bounds()?,
+    &target.working_area()?,
+  ))?;
+  tracing::info!(
+    hwnd = window.id().0,
+    display = ?target.name(),
+    "Requested game placement on the preferred monitor"
+  );
+  Ok(())
+}
+
 fn is_steam_big_picture(
   window: &NativeWindow,
   process: &str,
@@ -525,6 +603,16 @@ fn route_game(
     } else {
       state.dispatcher.nearest_display(window).ok()
     };
+    let managed_monitors = &config.value.general.managed_monitors;
+    if !already_on_games
+      && !managed_monitors.is_empty()
+      && display
+        .as_ref()
+        .and_then(|display| state.monitor_from_native(display))
+        .is_none()
+    {
+      return Ok(false);
+    }
     let fullscreen = display.as_ref().is_some_and(|display| {
       is_fullscreen(window, display).unwrap_or(false)
     });
@@ -537,7 +625,11 @@ fn route_game(
           .as_ref()
           .is_some_and(|display| !routes_from_display(display, monitors))
       });
-    if !(already_on_games || fullscreen || new_window && keep_on_display) {
+    if !(already_on_games
+      || fullscreen
+      || new_window
+        && (keep_on_display || settings.preferred_monitor.is_some()))
+    {
       return Ok(false);
     }
     let process = window.process_name()?;
@@ -546,15 +638,39 @@ fn route_game(
       wm_platform::window_executable_path(window).unwrap_or_default();
     let automatic =
       is_game(&process, &class, &path, &settings.game_directories);
-    if !(automatic
-      || matches_game_application(&process, settings)
+    let game = automatic || matches_game_application(&process, settings);
+    if !(game
       || keep_on_display && is_steam_big_picture(window, &process, &class))
     {
       return Ok(false);
     }
+
+    let preferred = if game && !already_on_games {
+      preferred_game_display(state, settings, managed_monitors)
+    } else {
+      None
+    };
+    if let Some(target) = preferred {
+      if let Err(error) = move_game_to_display(
+        window,
+        state,
+        display.as_ref(),
+        &target,
+        fullscreen,
+      ) {
+        // A temporary move failure must not send the game to another
+        // Windows desktop. Later window events can retry the placement.
+        state.game_desktop.report(&error);
+      }
+      return Ok(true);
+    }
+
     if keep_on_display {
       detach_game(window, state)?;
       return Ok(true);
+    }
+    if !already_on_games && !fullscreen {
+      return Ok(false);
     }
 
     let destination = state.game_desktop.destination(settings)?;
@@ -607,6 +723,8 @@ pub fn route_assigned_work_window(
   if !config.value.general.game_desktop.enabled
     || state.game_desktop.windows.contains_key(&window.id())
     || state.ignored_windows.contains(window)
+    || (!config.value.general.managed_monitors.is_empty()
+      && state.nearest_monitor(window, config).is_none())
   {
     return Ok(false);
   }
@@ -1094,6 +1212,23 @@ pub fn toggle(
 mod tests {
   use super::*;
   use crate::traits::CommonGetters;
+
+  #[test]
+  fn preferred_display_fills_fullscreen_and_preserves_windowed_size() {
+    let source = Rect::from_xy(0, 0, 3440, 1440);
+    let bounds = Rect::from_xy(3440, 0, 3840, 2160);
+    let work_area = Rect::from_xy(3440, 0, 3840, 2120);
+    let windowed = Rect::from_xy(0, 0, 1280, 720);
+
+    assert_eq!(
+      preferred_game_frame(true, &source, &bounds, &work_area),
+      bounds
+    );
+    assert_eq!(
+      preferred_game_frame(false, &windowed, &bounds, &work_area),
+      Rect::from_xy(4720, 700, 1280, 720)
+    );
+  }
 
   #[test]
   fn game_routing_matches_only_primary_or_explicitly_selected_displays() {

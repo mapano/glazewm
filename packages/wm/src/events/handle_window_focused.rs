@@ -36,8 +36,21 @@ pub fn handle_window_focused(
     return Ok(());
   }
   let found_window = state.window_from_native(native_window);
-  let focused_container =
-    state.focused_container().context("No focused container.")?;
+  let Some(focused_container) = state.focused_container() else {
+    return Ok(());
+  };
+  if found_window.is_none()
+    && state.is_on_excluded_monitor(native_window, config)
+  {
+    state.is_focus_synced = false;
+    state.pending_sync.acknowledge_focus();
+    state.pending_sync.queue_focused_effect_update();
+    state
+      .layout_memory
+      .sync_tasks
+      .cancel(focused_container.id(), crate::sync_tasks::Operation::Focus);
+    return Ok(());
+  }
 
   // Update the focus sync state. If the OS focused window is not same as
   // the WM's focused container, then the focus is not synced.
